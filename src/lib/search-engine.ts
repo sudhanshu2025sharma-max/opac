@@ -5,7 +5,7 @@ import {
   type RuntimeSystemConfig,
 } from "./admin-telemetry";
 import { enrichAndCacheBookCovers } from "./covers";
-import { embedQuery, planLibraryQuery, synthesizeLibraryAnswer } from "./gemini";
+import { planLibraryQuery, synthesizeLibraryAnswer } from "./gemini";
 import { graphCountAuthorBooks, graphRagExpand } from "./neo4j";
 import {
   bm25fSearch,
@@ -317,16 +317,6 @@ async function resolveQueryVector(
   const termVec = await computeTermVectorFromTurso(semanticText);
   if (termVec) {
     return { vec: termVec, source: "turso-term-vectors-768d" };
-  }
-
-  try {
-    const embRes = await embedQuery(semanticText);
-    if (embRes.values) {
-      await saveCachedQueryEmbedding(semanticText, embRes.values);
-      return { vec: embRes.values, source: "gemini-direct" };
-    }
-  } catch (err) {
-    console.warn("Direct query embedding unavailable, using 768d semantic centroid:", err);
   }
 
   if (seedBookIds.length > 0) {

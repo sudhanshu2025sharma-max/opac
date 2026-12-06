@@ -180,11 +180,12 @@ class SearchEngineState:
 
         n_docs = len(self.books)
         self.doc_fields: List[Dict[str, Counter]] = []
+        self.term_docs: Dict[str, set] = defaultdict(set)
         self.avg_dl: Dict[str, float] = defaultdict(float)
         self.df: Counter = Counter()
         self.vocab: Counter = Counter()
 
-        for b in self.books:
+        for doc_idx, b in enumerate(self.books):
             fields_raw = {
                 "identifiers": f"{b['biblionumber']} {b['isbn']} {b['call_numbers']} {b['barcodes']}",
                 "title": b["title"],
@@ -211,6 +212,7 @@ class SearchEngineState:
                             self.vocab[t] += 1
             for t in seen_in_doc:
                 self.df[t] += 1
+                self.term_docs[t].add(doc_idx)
             self.doc_fields.append(doc_tf)
 
         for fname in self.avg_dl:
@@ -254,8 +256,18 @@ class SearchEngineState:
         elif field_filter == "branch":
             allowed_fields = {"branches"}
 
+        candidate_indices = set()
+        for term in clean_terms:
+            if term in self.term_docs:
+                candidate_indices.update(self.term_docs[term])
+            elif len(term) >= 3:
+                for k in self.term_docs:
+                    if k.startswith(term):
+                        candidate_indices.update(self.term_docs[k])
+
         scores: List[Tuple[int, float, List[str]]] = []
-        for idx, doc_tf in enumerate(self.doc_fields):
+        for idx in candidate_indices:
+            doc_tf = self.doc_fields[idx]
             total_score = 0.0
             matched_labels: List[str] = []
             for term in clean_terms:

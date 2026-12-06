@@ -35,34 +35,33 @@ No single search algorithm wins on every query:
 ScholarSearch combines **all four signals** simultaneously using **Reciprocal Rank Fusion (RRF)** and weighted score combination.
 
 ### 2.4 How Our 768-Dim Semantic Search Works Without Hitting API Quotas
-Calling an external embedding API (`gemini-embedding-001`) on every user keystroke fails under free-tier quotas (1,000 requests/day -> `429 Quota Exceeded`) and adds 400-800ms network latency.
+Calling an external embedding API (`gemini-embedding-001`) on every user keystroke fails under free-tier quotas (1,000 requests/day -> `429 Quota Exceeded`) and prevents indexing large catalogs for free.
 
-Our system eliminates runtime embedding failures completely using three layers built by `scripts/enrich_graph_and_index.py`:
-1. **Pre-Indexed Document Vectors**: All 1,000 catalog books have L2-normalized `768`-dim embeddings stored in Turso (`F32_BLOB(768)` + `books_vec_idx`) and in a local binary matrix `scripts/.cache/search_index.npz` (`(1000, 768)` float32).
-2. **Compositional Semantic Term Vectors (`17,106` terms & bigrams)**: For every meaningful word and 2-word phrase across the catalog, we computed an IDF-weighted semantic centroid from the books containing that term and stored all `17,106` unit vectors in BOTH `search_index.npz` and Turso's `term_vectors` table.
+Our system solves this permanently using a local ONNX + NumPy pipeline built by `scripts/ingest.py --provider local` and `scripts/enrich_graph_and_index.py`:
+1. **Local Hybrid `768`-Dim Embeddings (`BAAI/bge-small-en-v1.5` + `SVD-384`)**: Every catalog volume (`10,000 / 10,000` records) is embedded locally with zero API quota by fusing `384`-dim `BAAI/bge-small-en-v1.5` neural Transformer embeddings and `384`-dim NumPy randomized SVD corpus vectors into unified L2-normalized `768`-dim vectors stored in Turso (`F32_BLOB(768)`) and `scripts/.cache/search_index.npz` (`(10000, 768)` float32).
+2. **Compositional Semantic Term Vectors (`20,461` terms & bigrams)**: For informative terms and 2-word phrases across all 10,000 books, we computed IDF-weighted centroids from the matching book vectors and stored all `20,461` unit vectors in BOTH `search_index.npz` and Turso's `term_vectors` table.
 3. **Zero-Quota Query Projection at Search Time**:
-   - **Local Python Engine**: Multiplies active query term vectors (`< 1ms` in NumPy) against the `(1000, 768)` book matrix.
-   - **Vercel / Serverless TypeScript Fallback**: Queries matching terms in `term_vectors`, builds the normalized `768d` query vector in ~15ms via `computeTermVectorFromTurso()`, and queries Turso `vector_top_k('books_vec_idx', ...)`.
-   - **Fallback Safety Net**: If a rare query contains unknown words, cached `query_embeddings`, Gemini `embedQuery` (with 5-min 429 cooldown), and Rocchio Pseudo-Relevance Feedback centroids (`computeSemanticCentroidFromBooks`) ensure retrieval never crashes.
+   - **Local Python Engine**: Uses an inverted index (`self.term_docs`) for sub-5ms BM25F lookup and multiplies active query term vectors (`~2ms` in NumPy) against the `(10000, 768)` book matrix.
+   - **Vercel / Serverless TypeScript Fallback**: Queries matching terms in `term_vectors`, builds the normalized `768d` query vector in ~15ms via `computeTermVectorFromTurso()`, and queries Turso using `vector_top_k` or exact `vector_distance_cos` (~35ms across all 10,000 books).
+   - **Fallback Safety Net**: If a rare query contains unknown words, cached `query_embeddings` and Rocchio Pseudo-Relevance Feedback centroids (`computeSemanticCentroidFromBooks`) ensure retrieval works reliably without external embedding APIs.
 
 ### 2.5 How Our Knowledge Graph (GraphRAG) Works in Neo4j AuraDB
-A relational database only stores rows in isolation. In **Neo4j AuraDB**, every book is connected in an interconnected semantic web:
+A relational database only stores rows in isolation. In **Neo4j AuraDB**, all `10,000` volumes are connected in an interconnected semantic web:
 
-- **Nodes (`8,115+`)**:
-  - `Book` (biblionumber, title, ISBN, holdings counts)
-  - `Author` (authors & co-authors)
-  - `Subject` (topical headings from MARC 650a)
-  - `Discipline` (academic disciplines inferred across Computer Science, Math/Stats, Physics, Electrical/ECE, Mechanical, Chemical/Materials, Biotech, Civil, Humanities, Management)
-  - `Classification` (DDC / UDC call number prefixes)
-  - `Publisher`, `Series`, `Branch` (`IITD`, `ME`, etc.), `Collection` (`TB` Textbook, `REF`, `GEN`, etc.)
-- **Relationships (`~27,400+` total enriched links)**:
-  - `(:Book)-[:HAS_SUBJECT]->(:Subject)`
-  - `(:Subject)-[:RELATED_TO]-(:Subject)` (subject co-occurrence graph across volumes)
-  - `(:Book)-[:SIMILAR_TO]->(:Book)` (semantic cosine similarity `>= 0.78`)
-  - `(:Book)-[:IN_DISCIPLINE]->(:Discipline)`
-  - `(:Subject)-[:PART_OF]->(:Discipline)` and `(:Classification)-[:BELONGS_TO]->(:Discipline)`
-  - `(:Author)-[:WROTE]->(:Book)` and `(:Author)-[:COLLABORATED_WITH]-(:Author)`
-  - `(:Book)-[:HELD_AT]->(:Branch)`, `(:Book)-[:PUBLISHED_BY]->(:Publisher)`, `(:Book)-[:IN_COLLECTION]->(:Collection)`, `(:Book)-[:IN_SERIES]->(:Series)`
+- **Nodes (`46,333` total)**:
+  - `Book` (`10,000`), `Author` (`10,293`), `Subject` (`18,496`), `Classification` (`4,292`), `Series` (`2,098`), `Publisher` (`1,129`), `Discipline` (`10`), `Branch` (`9`), `Collection` (`5`), `SystemKeepalive` (`1`)
+- **Relationships (`146,381` total enriched links)**:
+  - `(:Book)-[:HAS_SUBJECT]->(:Subject)` (`32,497`)
+  - `(:Subject)-[:PART_OF]->(:Discipline)` (`28,112`)
+  - `(:Author)-[:WROTE]->(:Book)` (`14,174`)
+  - `(:Book)-[:IN_DISCIPLINE]->(:Discipline)` (`12,655`)
+  - `(:Book)-[:HELD_AT]->(:Branch)` (`10,709`)
+  - `(:Book)-[:CLASSIFIED_AS]->(:Classification)` (`10,000`) and `(:Classification)-[:BELONGS_TO]->(:Discipline)` (`6,181`)
+  - `(:Book)-[:PUBLISHED_BY]->(:Publisher)` (`9,999`)
+  - `(:Book)-[:SIMILAR_TO]->(:Book)` (`8,292`, high-confidence cosine similarity `>= 0.82`)
+  - `(:Author)-[:COLLABORATED_WITH]-(:Author)` (`5,542`)
+  - `(:Book)-[:IN_COLLECTION]->(:Collection)` (`4,034`), `(:Book)-[:IN_SERIES]->(:Series)` (`3,652`)
+  - `(:Subject)-[:RELATED_TO]-(:Subject)` (`534` high-frequency co-occurrence links)
 
 During search, `graphRagExpand` executes a multi-branch Cypher union across `Subject`, `Subject-[:RELATED_TO]-Subject`, `Discipline`, `Classification`, and `Author`, boosting undergraduate textbooks (`TB`) when students search for course material.
 
@@ -95,14 +94,14 @@ Browser UI (Next.js 15 / React 19 / React Bits)
 Next.js App Router API Layer (/api/chat, /api/search, /api/enhance, /api/summarize, /api/ratings, /api/admin/*)
   |-- Local High-Speed Path (when PYTHON_ENGINE_URL is reachable)
   |     '--> Python Flask + NumPy Service (python_engine/server.py on port 8001)
-  |            |-- In-Memory 10-Field BM25F + Exact Access-Point
-  |            |-- Vectorized (1000 x 768) Cosine Matrix Multiplication (<1ms)
+  |            |-- In-Memory Inverted Index 10-Field BM25F + Exact Access-Point
+  |            |-- Vectorized (10000 x 768) Cosine Matrix Multiplication (~2ms)
   |            '-- Neo4j AuraDB HTTP Query API v2 Multi-Hop Traversal
   |
   |-- Serverless Cloud Path (Vercel Auto-Fallback when Python Engine is absent)
   |     '--> TypeScript Search Orchestrator (src/lib/search-engine.ts)
   |            |-- Turso FTS5 BM25F + SQL Exact Identifiers
-  |            |-- Turso Compositional Term Vectors + vector_top_k('books_vec_idx')
+  |            |-- Turso Compositional Term Vectors + vector_distance_cos (~35ms)
   |            '-- Neo4j AuraDB HTTP Query API v2 (graphRagExpand)
   |
   '-- Persistent Data & Telemetry Stores
@@ -126,7 +125,7 @@ Next.js App Router API Layer (/api/chat, /api/search, /api/enhance, /api/summari
   - `src/lib/admin-auth.ts`: HMAC-SHA256 cookie signing, server-side `admin_sessions` database validation/revocation, `admin_users` email allowlist checks, passkey timing-safe check, and dynamic/editable Google OAuth Redirect URI resolver.
   - `src/lib/admin-telemetry.ts`: `search_logs`, `backend_logs`, and `system_config` management with 15-second cached runtime config reads.
 - **Python Indexing & Search Microservice**:
-  - `scripts/enrich_graph_and_index.py`: Offline builder generating `SIMILAR_TO`, `RELATED_TO`, `COLLABORATED_WITH`, `IN_DISCIPLINE`, `PART_OF`, `BELONGS_TO` in Neo4j and `17,106` `term_vectors` in Turso + `search_index.npz`.
+  - `scripts/enrich_graph_and_index.py`: Offline builder generating `SIMILAR_TO`, `RELATED_TO`, `COLLABORATED_WITH`, `IN_DISCIPLINE`, `PART_OF`, `BELONGS_TO` in Neo4j and `20,461` `term_vectors` in Turso + `search_index.npz`.
   - `python_engine/server.py`: Flask + NumPy + Neo4j HTTP API service (`npm run py:engine`) serving `/health`, `/logs`, and `/search` while honoring live `weights` and `enableGraph` pushed from Next.js runtime config.
 
 ---

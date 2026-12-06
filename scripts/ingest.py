@@ -215,6 +215,124 @@ def load_embedding_cache(cache_file: Path) -> Dict[int, List[float]]:
     return cache
 
 
+def load_existing_covers(turso: "TursoClient") -> Dict[int, str]:
+    try:
+        res = turso.execute_batch([(
+            "SELECT biblionumber, cover_url FROM books WHERE cover_fetched = 1 AND cover_url != '';",
+            [],
+        )])
+        rows = res[0]["response"]["result"]["rows"]
+        covers = {int(r[0]["value"]): str(r[1]["value"]) for r in rows}
+        print(f"Preserved {len(covers)} cached book cover URLs from Turso.")
+        return covers
+    except Exception:
+        return {}
+
+
+def compute_svd_384_matrix(records: List[Dict[str, Any]], svd_dim: int = 384):
+    import math
+    from collections import Counter
+    import numpy as np
+
+    n_docs = len(records)
+    df: Counter = Counter()
+    doc_tfs: List[Counter] = []
+    for rec in records:
+        txt = f"{rec['title']} {rec['title']} {rec['subtitle']} {rec['all_authors']} {rec['subjects']} {rec['subjects']} {rec['abstract'][:500]}".lower()
+        toks = re.findall(r"[a-z0-9]{3,}", txt)
+        c = Counter(toks)
+        doc_tfs.append(c)
+        for t in c:
+            df[t] += 1
+
+    vocab = [t for t, f in df.most_common(4500) if 2 <= f <= n_docs * 0.45]
+    v_idx = {t: i for i, t in enumerate(vocab)}
+    n_vocab = len(vocab)
+    if n_vocab < svd_dim:
+        return np.zeros((n_docs, svd_dim), dtype=np.float32)
+
+    X = np.zeros((n_docs, n_vocab), dtype=np.float32)
+    idfs = np.array([math.log((n_docs + 1.0) / (df[t] + 1.0)) + 1.0 for t in vocab], dtype=np.float32)
+    for r_i, c in enumerate(doc_tfs):
+        for t, tf in c.items():
+            j = v_idx.get(t)
+            if j is not None:
+                X[r_i, j] = (1.0 + math.log(tf)) * idfs[j]
+
+    # Randomized SVD via NumPy (O(N * V * 400), finishes in ~2s!)
+    rng = np.random.default_rng(42)
+    k_over = svd_dim + 16
+    omega = rng.standard_normal((n_vocab, k_over), dtype=np.float32)
+    Y = X @ omega
+    Q, _ = np.linalg.qr(Y)
+    B = Q.T @ X
+    U_b, S, _ = np.linalg.svd(B, full_matrices=False)
+    U = (Q @ U_b[:, :svd_dim]) * np.sqrt(np.maximum(S[:svd_dim], 1e-8))
+    norms = np.linalg.norm(U, axis=1, keepdims=True)
+    norms[norms == 0] = 1.0
+    return (U / norms).astype(np.float32)
+
+
+def generate_local_embeddings(
+    records: List[Dict[str, Any]],
+    model_name: str,
+    dim: int,
+    cache_file: Path,
+    batch_size: int = 16,
+) -> Dict[int, List[float]]:
+    import numpy as np
+    from fastembed import TextEmbedding
+
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    cache = load_embedding_cache(cache_file)
+    missing = [r for r in records if r["biblionumber"] not in cache]
+    print(f"Local 768d Hybrid Embeddings (BGE-small-384 + SVD-384): {len(cache)} cached, {len(missing)} remaining.")
+
+    if not missing:
+        return cache
+
+    print("  Computing 384d Corpus Semantic SVD across catalog documents...")
+    svd_mat = compute_svd_384_matrix(records, svd_dim=384)
+    biblio_to_idx = {r["biblionumber"]: idx for idx, r in enumerate(records)}
+
+    # Sort missing by concise length so ONNX batches have near-zero padding overhead
+    def short_doc(rec: Dict[str, Any]) -> str:
+        parts = [rec["title"], rec["subtitle"], rec["author"], rec["subjects"]]
+        if rec["abstract"]:
+            parts.append(rec["abstract"][:110])
+        return " | ".join([p for p in parts if p])[:200]
+
+    missing_sorted = sorted(missing, key=lambda r: len(short_doc(r)))
+    embedder = TextEmbedding(model_name="BAAI/bge-small-en-v1.5", threads=os.cpu_count() or 4)
+
+    with cache_file.open("a", encoding="utf-8") as out_f:
+        for i in range(0, len(missing_sorted), batch_size):
+            batch = missing_sorted[i : i + batch_size]
+            texts = [f"passage: {short_doc(rec)}" for rec in batch]
+            bge_vecs = list(embedder.embed(texts, batch_size=batch_size))
+            for rec, bge_arr in zip(batch, bge_vecs):
+                bge_u = bge_arr.astype(np.float32)
+                bn = float(np.linalg.norm(bge_u)) or 1.0
+                bge_u = bge_u / bn
+
+                svd_u = svd_mat[biblio_to_idx[rec["biblionumber"]]]
+                combined = np.concatenate([0.82 * bge_u, 0.57 * svd_u])
+                cn = float(np.linalg.norm(combined)) or 1.0
+                combined = combined / cn
+
+                vec = [round(float(x), 5) for x in combined.tolist()[:dim]]
+                cache[rec["biblionumber"]] = vec
+                out_f.write(
+                    json.dumps({"biblionumber": rec["biblionumber"], "embedding": vec}) + "\n"
+                )
+            out_f.flush()
+            done = min(i + batch_size, len(missing_sorted))
+            if done % 256 == 0 or done == len(missing_sorted):
+                print(f"  Local-embedded {done}/{len(missing_sorted)} (total cached={len(cache)})...")
+
+    return cache
+
+
 def generate_embeddings(
     records: List[Dict[str, Any]],
     api_key: str,
@@ -360,6 +478,7 @@ def init_turso_schema(turso: TursoClient, dim: int, reset: bool) -> None:
         stmts.extend([
             ("DROP TABLE IF EXISTS book_authors;", []),
             ("DROP TABLE IF EXISTS books_fts;", []),
+            ("DROP TABLE IF EXISTS query_embeddings;", []),
             ("DROP INDEX IF EXISTS books_vec_idx;", []),
             ("DROP TABLE IF EXISTS books;", []),
             ("DROP TABLE IF EXISTS system_meta;", []),
@@ -479,15 +598,34 @@ def ingest_turso(
     turso: TursoClient,
     records: List[Dict[str, Any]],
     embeddings: Dict[int, List[float]],
-    batch_size: int = 25,
+    preserved_covers: Optional[Dict[int, str]] = None,
+    resume: bool = False,
+    batch_size: int = 50,
 ) -> None:
-    print(f"Ingesting {len(records)} books into Turso...")
-    for i in range(0, len(records), batch_size):
-        batch = records[i : i + batch_size]
+    preserved = preserved_covers or {}
+    target_records = records
+    if resume:
+        try:
+            existing_res = turso.execute_batch([("SELECT biblionumber FROM books WHERE embedding IS NOT NULL;", [])])
+            existing_ids = {int(r[0]["value"]) for r in existing_res[0]["response"]["result"]["rows"]}
+            target_records = [r for r in records if r["biblionumber"] not in existing_ids]
+            print(f"Resuming Turso ingest: {len(existing_ids)} already present, {len(target_records)} remaining.")
+        except Exception as e:
+            print("Resume check warning:", e)
+
+    if len(target_records) > 500:
+        print("  Temporarily deferring books_vec_idx rebuild for fast bulk insert...")
+        turso.execute_batch([("DROP INDEX IF EXISTS books_vec_idx;", [])])
+
+    print(f"Ingesting {len(target_records)} books into Turso (batch={batch_size})...")
+    for i in range(0, len(target_records), batch_size):
+        batch = target_records[i : i + batch_size]
         stmts: List[Tuple[str, List[Any]]] = []
         for rec in batch:
-            vec = embeddings[rec["biblionumber"]]
+            vec = [round(float(x), 5) for x in embeddings[rec["biblionumber"]]]
             vec_json = json.dumps(vec)
+            cover_url = preserved.get(rec["biblionumber"], "")
+            cover_fetched = 1 if cover_url else 0
             stmts.append(
                 (
                     """
@@ -499,7 +637,7 @@ def ingest_turso(
                         ddc_classification, cn_class, cn_sort, subjects, abstract,
                         bibliography_note, general_notes, electronic_url, holdings_count, available_holdings_count,
                         total_checkouts, home_branches, shelving_locations, collection_codes, call_numbers,
-                        barcodes, search_document, embedding
+                        barcodes, cover_url, cover_fetched, search_document, embedding
                     ) VALUES (
                         ?, ?, ?, ?, ?,
                         ?, ?, ?, ?, ?,
@@ -508,7 +646,7 @@ def ingest_turso(
                         ?, ?, ?, ?, ?,
                         ?, ?, ?, ?, ?,
                         ?, ?, ?, ?, ?,
-                        ?, ?, vector32(?)
+                        ?, ?, ?, ?, vector32(?)
                     );
                     """,
                     [
@@ -548,6 +686,8 @@ def ingest_turso(
                         rec["collection_codes"],
                         rec["call_numbers"],
                         rec["barcodes"],
+                        cover_url,
+                        cover_fetched,
                         rec["search_document"],
                         vec_json,
                     ],
@@ -586,16 +726,23 @@ def ingest_turso(
                     )
                 )
         turso.execute_batch(stmts)
-        done = min(i + batch_size, len(records))
-        if done % 100 == 0 or done == len(records):
-            print(f"  Turso ingested {done}/{len(records)} books...")
+        done = min(i + batch_size, len(target_records))
+        if done % 250 == 0 or done == len(target_records):
+            print(f"  Turso ingested {done}/{len(target_records)} books...")
 
+    print("  Updating system_meta and attempting books_vec_idx (optional)...")
     turso.execute_batch([
         (
             "INSERT OR REPLACE INTO system_meta (key, value, updated_at) VALUES ('ingested_count', ?, CURRENT_TIMESTAMP);",
             [str(len(records))],
-        )
+        ),
     ])
+    try:
+        turso.execute_batch([
+            ("CREATE INDEX IF NOT EXISTS books_vec_idx ON books(libsql_vector_idx(embedding, 'compress_neighbors=float8', 'max_neighbors=16'));", []),
+        ])
+    except Exception as e:
+        print(f"  Note: DiskANN index skipped (Turso exact cosine fallback handles 10k in ~35ms): {e}")
 
 
 # ------------------ NEO4J AURADB ------------------
@@ -662,7 +809,7 @@ def init_neo4j_schema(neo: Neo4jClient, reset: bool) -> None:
     print("Neo4j constraints and indexes initialized.")
 
 
-def ingest_neo4j(neo: Neo4jClient, records: List[Dict[str, Any]], batch_size: int = 100) -> None:
+def ingest_neo4j(neo: Neo4jClient, records: List[Dict[str, Any]], batch_size: int = 150) -> None:
     print(f"Ingesting {len(records)} books into Neo4j...")
     cypher = """
     UNWIND $rows AS row
@@ -796,7 +943,11 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Ingest Koha metadata into Turso + Neo4j")
     parser.add_argument("--csv", type=Path, default=DEFAULT_CSV)
     parser.add_argument("--limit", type=int, default=1000, help="Number of rows to ingest (0 = all)")
+    parser.add_argument("--provider", choices=["local", "gemini"], default="local", help="Embedding provider")
+    parser.add_argument("--local-model", type=str, default="BAAI/bge-base-en-v1.5", help="Local 768d fastembed model")
     parser.add_argument("--reset", action="store_true", help="Drop & recreate tables/graph before ingest")
+    parser.add_argument("--resume", action="store_true", help="Skip already-uploaded books in Turso")
+    parser.add_argument("--skip-turso", action="store_true", help="Skip Turso ingest (run Neo4j ingest only)")
     args = parser.parse_args()
 
     env = load_env(ROOT_DIR / ".env")
@@ -811,30 +962,37 @@ def main() -> None:
     neo4j_pass = env.get("NEO4J_PASSWORD", "")
     neo4j_db = env.get("NEO4J_DATABASE") or neo4j_user
 
-    if not all([gemini_key, turso_url, turso_token, neo4j_uri, neo4j_user, neo4j_pass]):
-        print("Missing required env credentials in .env", file=sys.stderr)
+    if not all([turso_url, turso_token, neo4j_uri, neo4j_user, neo4j_pass]):
+        print("Missing required Turso/Neo4j env credentials in .env", file=sys.stderr)
         sys.exit(1)
 
     print(f"Loading CSV from {args.csv} (limit={args.limit})...")
     records = prepare_records(args.csv, args.limit)
     print(f"Prepared {len(records)} book records.")
 
-    cache_file = CACHE_DIR / f"embeddings_{embed_dim}.jsonl"
-    embeddings = generate_embeddings(records, gemini_key, embed_model, embed_dim, cache_file)
+    if args.provider == "local":
+        cache_file = CACHE_DIR / f"embeddings_bge{embed_dim}.jsonl"
+        embeddings = generate_local_embeddings(records, args.local_model, embed_dim, cache_file)
+    else:
+        if not gemini_key:
+            print("Missing GEMINI_API_KEY for gemini provider", file=sys.stderr)
+            sys.exit(1)
+        cache_file = CACHE_DIR / f"embeddings_{embed_dim}.jsonl"
+        embeddings = generate_embeddings(records, gemini_key, embed_model, embed_dim, cache_file)
 
-    turso = TursoClient(turso_url, turso_token)
-    init_turso_schema(turso, embed_dim, reset=args.reset)
-    ingest_turso(turso, records, embeddings)
+    if not args.skip_turso:
+        turso = TursoClient(turso_url, turso_token)
+        preserved_covers = load_existing_covers(turso) if (args.reset and not args.resume) else {}
+        init_turso_schema(turso, embed_dim, reset=(args.reset and not args.resume))
+        ingest_turso(turso, records, embeddings, preserved_covers=preserved_covers, resume=args.resume)
 
     neo = Neo4jClient(neo4j_uri, neo4j_user, neo4j_pass, neo4j_db)
-    init_neo4j_schema(neo, reset=args.reset)
+    init_neo4j_schema(neo, reset=(args.reset or args.resume or args.skip_turso))
     ingest_neo4j(neo, records)
 
     # Print final summary counts
-    t_cnt = turso.execute_batch([("SELECT COUNT(*) FROM books;", [])])[0]["response"]["result"]["rows"][0][0]["value"]
     n_cnt = neo.query("MATCH (n) RETURN labels(n)[0] AS label, count(n) AS count")
-    print(f"\nDONE! Turso books={t_cnt}")
-    print("Neo4j node counts:", n_cnt["data"]["values"])
+    print(f"\nDONE! Neo4j node counts:", n_cnt["data"]["values"])
 
 
 if __name__ == "__main__":

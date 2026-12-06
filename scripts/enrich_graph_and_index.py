@@ -15,6 +15,7 @@ Python Knowledge Graph & Semantic Context Indexer:
   5. Exports `scripts/.cache/search_index.npz` for instant startup of `python_engine/server.py`.
 """
 
+import argparse
 import base64
 import json
 import math
@@ -31,7 +32,7 @@ import requests
 ROOT_DIR = Path(__file__).resolve().parent.parent
 CSV_PATH = ROOT_DIR / "koha_10000_complete_metadata.csv"
 CACHE_DIR = ROOT_DIR / "scripts" / ".cache"
-EMB_CACHE_FILE = CACHE_DIR / "embeddings_768.jsonl"
+EMB_CACHE_FILE = CACHE_DIR / "embeddings_bge768.jsonl"
 INDEX_NPZ_FILE = CACHE_DIR / "search_index.npz"
 META_JSON_FILE = CACHE_DIR / "books_meta.json"
 
@@ -230,13 +231,20 @@ class TursoClient:
             reqs.append({"type": "execute", "stmt": {"sql": sql, "args": typed_args}})
         reqs.append({"type": "close"})
 
-        r = requests.post(f"{self.http_url}/v2/pipeline", headers=self.headers, json={"requests": reqs}, timeout=60)
-        r.raise_for_status()
-        res = r.json()
-        for idx, item in enumerate(res["results"][:-1]):
-            if item["type"] != "ok":
-                raise RuntimeError(f"Turso error idx={idx}: {item.get('error')} | SQL={stmts[idx][0][:100]}")
-        return res["results"][:-1]
+        import time
+        for attempt in range(4):
+            r = requests.post(f"{self.http_url}/v2/pipeline", headers=self.headers, json={"requests": reqs}, timeout=90)
+            if r.status_code == 200:
+                res = r.json()
+                for idx, item in enumerate(res["results"][:-1]):
+                    if item["type"] != "ok":
+                        raise RuntimeError(f"Turso error idx={idx}: {item.get('error')} | SQL={stmts[idx][0][:100]}")
+                return res["results"][:-1]
+            if r.status_code in (429, 502, 503, 504):
+                time.sleep(2 ** attempt)
+                continue
+            r.raise_for_status()
+        raise RuntimeError("Turso batch failed after retries")
 
 
 class Neo4jClient:
@@ -263,6 +271,12 @@ class Neo4jClient:
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description="Enrich Neo4j GraphRAG links and build Turso + NPZ semantic indexes")
+    parser.add_argument("--limit", type=int, default=0, help="Number of CSV rows (0 = all)")
+    parser.add_argument("--emb-cache", type=Path, default=EMB_CACHE_FILE)
+    args = parser.parse_args()
+
+    emb_path = args.emb_cache if args.emb_cache.exists() else (CACHE_DIR / "embeddings_768.jsonl")
     env = load_env(ROOT_DIR / ".env")
     turso = TursoClient(env["TURSO_DATABASE_URL"], env["TURSO_AUTH_TOKEN"])
     neo = Neo4jClient(
@@ -272,9 +286,9 @@ def main() -> None:
         env.get("NEO4J_DATABASE") or env["NEO4J_USERNAME"],
     )
 
-    print("1. Loading cached 768-dim embeddings & 1,000 CSV records...")
+    print(f"1. Loading cached 768-dim embeddings ({emb_path.name}) & CSV records...")
     emb_map: Dict[int, np.ndarray] = {}
-    with EMB_CACHE_FILE.open("r", encoding="utf-8") as f:
+    with emb_path.open("r", encoding="utf-8") as f:
         for line in f:
             if not line.strip():
                 continue
@@ -285,7 +299,9 @@ def main() -> None:
                 vec = vec / norm
             emb_map[int(obj["biblionumber"])] = vec
 
-    df = pd.read_csv(CSV_PATH, low_memory=False).head(1000)
+    df = pd.read_csv(CSV_PATH, low_memory=False)
+    if args.limit > 0:
+        df = df.head(args.limit)
     records: List[Dict[str, Any]] = []
     emb_matrix_list: List[np.ndarray] = []
 
@@ -354,22 +370,28 @@ def main() -> None:
     n_books = len(records)
     print(f"Loaded {n_books} books with normalized {emb_matrix.shape} vectors.")
 
-    # 2. Compute semantic SIMILAR_TO book links via numpy cosine matrix
+    # 2. Compute semantic SIMILAR_TO book links via chunked numpy cosine matrix (AuraDB-safe memory & count)
     print("2. Computing Book<->Book SIMILAR_TO semantic links & Subject<->Subject co-occurrence...")
-    sim_matrix = emb_matrix @ emb_matrix.T
-    np.fill_diagonal(sim_matrix, -1.0)
-
+    top_k_sim = 3 if n_books > 3000 else 4
+    sim_threshold = 0.82 if n_books > 3000 else 0.78
     book_sim_edges: List[Dict[str, Any]] = []
-    for i in range(n_books):
-        top_idx = np.argsort(sim_matrix[i])[::-1][:4]
-        for j in top_idx:
-            score = float(sim_matrix[i, j])
-            if score >= 0.78:
-                book_sim_edges.append({
-                    "b1": records[i]["biblionumber"],
-                    "b2": records[j]["biblionumber"],
-                    "score": round(score, 4),
-                })
+    emb_T = emb_matrix.T
+    for start in range(0, n_books, 1000):
+        end = min(n_books, start + 1000)
+        block = emb_matrix[start:end] @ emb_T
+        for local_idx in range(end - start):
+            global_i = start + local_idx
+            block[local_idx, global_i] = -1.0
+            top_idx = np.argpartition(block[local_idx], -top_k_sim)[-top_k_sim:]
+            top_idx = top_idx[np.argsort(block[local_idx, top_idx])[::-1]]
+            for j in top_idx:
+                score = float(block[local_idx, j])
+                if score >= sim_threshold:
+                    book_sim_edges.append({
+                        "b1": records[global_i]["biblionumber"],
+                        "b2": records[j]["biblionumber"],
+                        "score": round(score, 4),
+                    })
 
     subj_pair_counts: Counter = Counter()
     coauthor_counts: Counter = Counter()
@@ -387,10 +409,12 @@ def main() -> None:
                 if a != b:
                     coauthor_counts[(a, b)] += 1
 
+    min_subj_co = 3 if n_books > 3000 else 2
+    max_subj_edges = 1500 if n_books > 3000 else 600
     subj_rel_edges = [
         {"s1": a, "s2": b, "weight": w}
-        for (a, b), w in subj_pair_counts.most_common(600)
-        if w >= 2
+        for (a, b), w in subj_pair_counts.most_common(max_subj_edges)
+        if w >= min_subj_co
     ]
     coauthor_edges = [
         {"a1": a, "a2": b, "books": w}
@@ -411,7 +435,7 @@ def main() -> None:
         }
         for rec in records
     ]
-    for i in range(0, len(disc_rows), 100):
+    for i in range(0, len(disc_rows), 200):
         neo.query(
             """
             UNWIND $rows AS row
@@ -437,8 +461,10 @@ def main() -> None:
               MERGE (s)-[:PART_OF]->(d)
             )
             """,
-            {"rows": disc_rows[i : i + 100]},
+            {"rows": disc_rows[i : i + 200]},
         )
+        if (i + 200) % 2000 == 0 or i + 200 >= len(disc_rows):
+            print(f"    Linked disciplines for {min(i + 200, len(disc_rows))}/{len(disc_rows)} books...")
 
     for i in range(0, len(book_sim_edges), 250):
         neo.query(
@@ -486,23 +512,35 @@ def main() -> None:
         for t in unique_terms:
             term_doc_indices[t].append(idx)
 
-    # Keep informative terms & bigrams (df >= 2 and df <= 450, plus all single-book author/title unigrams >= 4 chars!)
+    # Keep informative terms & bigrams capped cleanly for Turso + local NPZ
+    min_df_thresh = 3 if n_books > 3000 else 2
+    max_df_thresh = max(450, int(n_books * 0.42))
+    candidates: List[Tuple[str, List[int]]] = []
+    for term, idxs in term_doc_indices.items():
+        df_val = len(idxs)
+        is_unigram = " " not in term
+        if (min_df_thresh <= df_val <= max_df_thresh) or (n_books <= 3000 and is_unigram and df_val == 1 and len(term) >= 4):
+            candidates.append((term, idxs))
+
+    # For large catalogs (10k+), keep unigrams prioritized + top 22,000 most informative terms
+    if len(candidates) > 22000:
+        candidates.sort(key=lambda kv: (0 if " " not in kv[0] else 1, -len(kv[1])))
+        candidates = candidates[:22000]
+
     selected_terms: List[str] = []
     term_vecs_list: List[np.ndarray] = []
     term_idfs: List[float] = []
 
-    for term, idxs in term_doc_indices.items():
+    for term, idxs in candidates:
         df_val = len(idxs)
-        is_unigram = " " not in term
-        if (df_val >= 2 and df_val <= 450) or (is_unigram and df_val == 1 and len(term) >= 4):
-            centroid = emb_matrix[idxs].mean(axis=0)
-            norm = np.linalg.norm(centroid)
-            if norm > 0:
-                centroid = centroid / norm
-            idf = math.log((n_books + 1.0) / (df_val + 1.0)) + 1.0
-            selected_terms.append(term)
-            term_vecs_list.append(centroid.astype(np.float32))
-            term_idfs.append(float(idf))
+        centroid = emb_matrix[idxs].mean(axis=0)
+        norm = np.linalg.norm(centroid)
+        if norm > 0:
+            centroid = centroid / norm
+        idf = math.log((n_books + 1.0) / (df_val + 1.0)) + 1.0
+        selected_terms.append(term)
+        term_vecs_list.append(centroid.astype(np.float32))
+        term_idfs.append(float(idf))
 
     term_matrix = np.vstack(term_vecs_list).astype(np.float32)
     print(f"  Built {len(selected_terms)} semantic term vectors (shape={term_matrix.shape}).")
@@ -546,8 +584,8 @@ def main() -> None:
 
     # Update books.discipline & books_fts context in batches
     print("  Updating books_fts with enriched discipline/context...")
-    for i in range(0, len(records), 40):
-        batch = records[i : i + 40]
+    for i in range(0, len(records), 60):
+        batch = records[i : i + 60]
         stmts: List[Tuple[str, List[Any]]] = []
         for rec in batch:
             enriched_abstract = f"{rec['context_tags']} | {rec['abstract']}".strip(" |")
@@ -578,22 +616,29 @@ def main() -> None:
                 ],
             ))
         turso.execute_batch(stmts)
+        if (i + 60) % 1800 == 0 or i + 60 >= len(records):
+            print(f"    Enriched FTS5 {min(i + 60, len(records))}/{len(records)}...")
 
-    print("  Uploading term_vectors to Turso (in batches of 80)...")
-    for i in range(0, len(selected_terms), 80):
+    turso.execute_batch([(
+        "INSERT OR REPLACE INTO system_meta (key, value, updated_at) VALUES ('ingested_count', ?, CURRENT_TIMESTAMP);",
+        [str(len(records))],
+    )])
+
+    print("  Uploading term_vectors to Turso (in batches of 100)...")
+    for i in range(0, len(selected_terms), 100):
         stmts = []
-        for j in range(i, min(i + 80, len(selected_terms))):
+        for j in range(i, min(i + 100, len(selected_terms))):
             t = selected_terms[j]
-            df_val = len(term_doc_indices[t])
+            df_val = len(candidates[j][1])
             idf_val = term_idfs[j]
-            vec_json = json.dumps(np.round(term_matrix[j], 5).tolist())
+            vec_json = json.dumps(np.round(term_matrix[j], 4).tolist())
             stmts.append((
                 "INSERT OR REPLACE INTO term_vectors (term, df, idf, embedding) VALUES (?, ?, ?, vector32(?));",
                 [t, df_val, idf_val, vec_json],
             ))
         turso.execute_batch(stmts)
-        if (i + 80) % 800 == 0 or i + 80 >= len(selected_terms):
-            print(f"    Uploaded {min(i + 80, len(selected_terms))}/{len(selected_terms)} term vectors...")
+        if (i + 100) % 2000 == 0 or i + 100 >= len(selected_terms):
+            print(f"    Uploaded {min(i + 100, len(selected_terms))}/{len(selected_terms)} term vectors...")
 
     # Print Neo4j summary
     rel_counts = neo.query("MATCH ()-[r]->() RETURN type(r) AS type, count(r) AS count ORDER BY count DESC")

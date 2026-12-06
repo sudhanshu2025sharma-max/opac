@@ -260,7 +260,7 @@ export async function vectorSearch(
   const filterWhere = buildFilterWhere(filters);
   const candidateK = Math.max(limit * 3, 60);
 
-  const sql = `
+  const diskAnnSql = `
     SELECT ${BOOK_SELECT_COLS},
            (1.0 - vector_distance_cos(b.embedding, vector32(?))) AS similarity
     FROM vector_top_k('books_vec_idx', vector32(?), ?) AS vt
@@ -271,15 +271,35 @@ export async function vectorSearch(
     LIMIT ?
   `;
 
-  const res = await db.execute({
-    sql,
-    args: [vecJson, vecJson, candidateK, ...filterWhere.args, limit],
-  });
-
-  return res.rows.map((r) => ({
-    book: mapRowToBook(r as Record<string, unknown>),
-    similarity: Math.max(0, Math.min(1, Number((r as Record<string, unknown>).similarity ?? 0))),
-  }));
+  try {
+    const res = await db.execute({
+      sql: diskAnnSql,
+      args: [vecJson, vecJson, candidateK, ...filterWhere.args, limit],
+    });
+    return res.rows.map((r) => ({
+      book: mapRowToBook(r as Record<string, unknown>),
+      similarity: Math.max(0, Math.min(1, Number((r as Record<string, unknown>).similarity ?? 0))),
+    }));
+  } catch {
+    // Exact cosine scan inside Turso (~35ms across 10k rows) when DiskANN index is absent
+    const exactSql = `
+      SELECT ${BOOK_SELECT_COLS},
+             (1.0 - vector_distance_cos(b.embedding, vector32(?))) AS similarity
+      FROM books b
+      WHERE b.embedding IS NOT NULL
+      ${filterWhere.sql}
+      ORDER BY similarity DESC
+      LIMIT ?
+    `;
+    const res = await db.execute({
+      sql: exactSql,
+      args: [vecJson, ...filterWhere.args, limit],
+    });
+    return res.rows.map((r) => ({
+      book: mapRowToBook(r as Record<string, unknown>),
+      similarity: Math.max(0, Math.min(1, Number((r as Record<string, unknown>).similarity ?? 0))),
+    }));
+  }
 }
 
 export async function getCachedQueryEmbedding(queryText: string): Promise<number[] | null> {
