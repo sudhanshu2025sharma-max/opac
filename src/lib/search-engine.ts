@@ -62,21 +62,21 @@ function levenshtein(a: string, b: string): number {
   const m = a.length;
   const n = b.length;
   if (Math.abs(m - n) > 2) return 99;
-  const dp: number[] = Array.from({ length: n + 1 }, (_, j) => j);
+  // Optimal String Alignment (Damerau-Levenshtein) counts adjacent swaps like "pyhton" <-> "python" as distance 1
+  const dp: number[][] = Array.from({ length: m + 1 }, () => new Array<number>(n + 1).fill(0));
+  for (let i = 0; i <= m; i++) dp[i][0] = i;
+  for (let j = 0; j <= n; j++) dp[0][j] = j;
   for (let i = 1; i <= m; i++) {
-    let prev = dp[0];
-    dp[0] = i;
     for (let j = 1; j <= n; j++) {
-      const temp = dp[j];
-      if (a[i - 1] === b[j - 1]) {
-        dp[j] = prev;
-      } else {
-        dp[j] = 1 + Math.min(prev, dp[j], dp[j - 1]);
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      let val = Math.min(dp[i - 1][j] + 1, dp[i][j - 1] + 1, dp[i - 1][j - 1] + cost);
+      if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) {
+        val = Math.min(val, dp[i - 2][j - 2] + 1);
       }
-      prev = temp;
+      dp[i][j] = val;
     }
   }
-  return dp[n];
+  return dp[m][n];
 }
 
 /**
@@ -177,7 +177,7 @@ async function resolveDidYouMean(
       return rawWord;
     }
 
-    // Find closest catalog word within Levenshtein <= 2
+    // Find closest catalog word (transpositions count as distance 1; require higher frequency for distance 2)
     let bestWord: string | null = null;
     let bestDist = 3;
     let bestFreq = 0;
@@ -185,14 +185,15 @@ async function resolveDidYouMean(
     for (const [cand, freq] of vocab.entries()) {
       if (Math.abs(cand.length - clean.length) > 2) continue;
       const dist = levenshtein(clean, cand);
-      if (dist <= 2 && (dist < bestDist || (dist === bestDist && freq > bestFreq))) {
+      const minReqFreq = dist <= 1 ? 2 : clean.length >= 5 ? 5 : 999;
+      if (dist <= 2 && freq >= minReqFreq && (dist < bestDist || (dist === bestDist && freq > bestFreq))) {
         bestDist = dist;
         bestWord = cand;
         bestFreq = freq;
       }
     }
 
-    if (bestWord && bestFreq >= 2) {
+    if (bestWord) {
       changed = true;
       return bestWord;
     }

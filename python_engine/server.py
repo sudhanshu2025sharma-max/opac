@@ -668,17 +668,23 @@ def format_book_payload(rec: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def levenshtein(a: str, b: str) -> int:
-    if abs(len(a) - len(b)) > 2:
+    m, n = len(a), len(b)
+    if abs(m - n) > 2:
         return 99
-    dp = list(range(len(b) + 1))
-    for i, ca in enumerate(a, 1):
-        prev = dp[0]
-        dp[0] = i
-        for j, cb in enumerate(b, 1):
-            tmp = dp[j]
-            dp[j] = prev if ca == cb else 1 + min(prev, dp[j], dp[j - 1])
-            prev = tmp
-    return dp[-1]
+    # Optimal String Alignment (Damerau-Levenshtein) counts adjacent swaps like "pyhton" <-> "python" as 1
+    dp = [[0] * (n + 1) for _ in range(m + 1)]
+    for i in range(m + 1):
+        dp[i][0] = i
+    for j in range(n + 1):
+        dp[0][j] = j
+    for i in range(1, m + 1):
+        for j in range(1, n + 1):
+            cost = 0 if a[i - 1] == b[j - 1] else 1
+            val = min(dp[i - 1][j] + 1, dp[i][j - 1] + 1, dp[i - 1][j - 1] + cost)
+            if i > 1 and j > 1 and a[i - 1] == b[j - 2] and a[i - 2] == b[j - 1]:
+                val = min(val, dp[i - 2][j - 2] + 1)
+            dp[i][j] = val
+    return dp[m][n]
 
 
 def check_did_you_mean(query: str) -> Optional[str]:
@@ -701,11 +707,12 @@ def check_did_you_mean(query: str) -> Optional[str]:
             if abs(len(cand) - len(clean)) > 2:
                 continue
             d = levenshtein(clean, cand)
-            if d <= 2 and (d < best_dist or (d == best_dist and freq > best_freq)):
+            min_freq = 2 if d <= 1 else (5 if len(clean) >= 5 else 999)
+            if d <= 2 and freq >= min_freq and (d < best_dist or (d == best_dist and freq > best_freq)):
                 best_dist = d
                 best = cand
                 best_freq = freq
-        if best and best_freq >= 2:
+        if best:
             changed = True
             out.append(best)
         else:

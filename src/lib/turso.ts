@@ -676,13 +676,31 @@ export async function getCatalogVocabulary(): Promise<Map<string, number>> {
   }
 
   const db = getTursoClient();
-  const res = await db.execute(
-    "SELECT title, subtitle, subjects, all_authors, publishercode FROM books LIMIT 2000"
-  );
+  const [tvRes, booksRes] = await Promise.all([
+    db
+      .execute("SELECT term, df FROM term_vectors WHERE term NOT LIKE '% %' AND LENGTH(term) >= 3")
+      .catch(() => null),
+    db
+      .execute("SELECT title, subjects, all_authors FROM books ORDER BY total_checkouts DESC, biblionumber DESC LIMIT 2000")
+      .catch(() => null),
+  ]);
 
   const vocab = new Map<string, number>();
-  for (const row of res.rows) {
-    const combined = `${row.title ?? ""} ${row.subtitle ?? ""} ${row.subjects ?? ""} ${row.all_authors ?? ""} ${row.publishercode ?? ""}`;
+  // Seed standard library terms stripped from term_vectors STOPWORDS so typos like "boks" -> "books" still work cleanly
+  for (const common of ["book", "books", "introduction", "handbook", "principles", "modern", "theory", "systems", "methods", "analysis", "engineering", "science"]) {
+    vocab.set(common, 500);
+  }
+
+  for (const row of tvRes?.rows ?? []) {
+    const term = String(row.term ?? "").trim().toLowerCase();
+    const df = Number(row.df ?? 0);
+    if (term.length >= 3 && !/^\d+$/.test(term) && df > 0) {
+      vocab.set(term, Math.max(vocab.get(term) ?? 0, df));
+    }
+  }
+
+  for (const row of booksRes?.rows ?? []) {
+    const combined = `${row.title ?? ""} ${row.subjects ?? ""} ${row.all_authors ?? ""}`;
     const tokens = combined
       .toLowerCase()
       .replace(/[^a-z0-9\s]/g, " ")
