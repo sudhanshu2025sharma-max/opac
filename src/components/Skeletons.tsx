@@ -1,5 +1,7 @@
 "use client";
 
+import LatticeLoader from "@/components/reactbits/LatticeLoader";
+
 export function BookCardSkeleton({ count = 4 }: { count?: number }) {
   return (
     <div className="space-y-3" aria-label="Loading search results">
@@ -166,18 +168,30 @@ export function AdminListSkeleton({ count = 4 }: { count?: number }) {
 
 export function BookDetailPageSkeleton() {
   return (
-    <div className="mx-auto max-w-5xl animate-pulse px-4 py-10 sm:px-6">
-      <div className="mb-6 h-5 w-36 rounded bg-slate-200" />
-      <div className="glass-panel rounded-3xl p-6 sm:p-8">
-        <div className="flex flex-col gap-6 sm:flex-row">
-          <div className="h-64 w-44 shrink-0 rounded-2xl bg-slate-200" />
+    <div className="relative z-10 mx-auto max-w-5xl space-y-5 px-3 py-6 sm:px-6 sm:py-10">
+      <div className="glass-panel flex items-center justify-between rounded-2xl px-4 py-3.5 sm:px-6">
+        <LatticeLoader
+          label="Loading book details, availability & Knowledge Graph links"
+          grid={4}
+          pattern="orbit"
+          color="#0f2942"
+          doneColor="#0d9488"
+          cellSize={6}
+          gap={3}
+          showTimer={true}
+          fontSize={12}
+        />
+      </div>
+      <div className="glass-panel animate-pulse rounded-2xl p-4 sm:rounded-3xl sm:p-8">
+        <div className="flex flex-col gap-5 sm:flex-row sm:gap-6">
+          <div className="mx-auto h-56 w-38 shrink-0 rounded-2xl bg-slate-200/80 sm:mx-0 sm:h-72 sm:w-48" />
           <div className="flex-1 space-y-3">
-            <div className="h-7 w-4/5 rounded bg-slate-200" />
-            <div className="h-4 w-2/3 rounded bg-slate-200" />
-            <div className="h-4 w-1/3 rounded bg-slate-200" />
-            <div className="mt-4 grid grid-cols-2 gap-3 pt-4 sm:grid-cols-3">
+            <div className="h-7 w-4/5 rounded bg-slate-200/80" />
+            <div className="h-4 w-2/3 rounded bg-slate-200/80" />
+            <div className="h-4 w-1/3 rounded bg-slate-200/80" />
+            <div className="mt-4 grid grid-cols-1 gap-3 pt-4 sm:grid-cols-2 md:grid-cols-3">
               {Array.from({ length: 6 }).map((_, i) => (
-                <div key={i} className="h-14 rounded-xl bg-slate-200" />
+                <div key={i} className="h-14 rounded-xl bg-slate-200/75" />
               ))}
             </div>
           </div>

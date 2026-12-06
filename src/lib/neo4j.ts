@@ -184,7 +184,7 @@ export async function graphRagExpand(params: {
 }
 
 export async function graphCountAuthorBooks(
-  authorQuery: string,
+  authorQuery?: string | null,
   publisherQuery?: string | null
 ): Promise<{
   totalBooks: number;
@@ -194,59 +194,123 @@ export async function graphCountAuthorBooks(
   publisherBreakdown: { publisher: string; count: number }[];
   cypherQuery: string;
 }> {
-  const authorTokens = normalizeTokens(authorQuery);
+  const authorTokens = authorQuery ? normalizeTokens(authorQuery) : [];
   const pubTokens = publisherQuery ? normalizeTokens(publisherQuery) : [];
 
-  const cypherQuery = publisherQuery && pubTokens.length > 0
-    ? `
+  let countCypher = "";
+  let breakdownCypher = "";
+  let sampleCypher = "";
+
+  if (authorTokens.length > 0 && pubTokens.length > 0) {
+    countCypher = `
       MATCH (a:Author)-[:WROTE]->(b:Book)-[:PUBLISHED_BY]->(p:Publisher)
       WHERE ALL(t IN $authorTokens WHERE a.name_norm CONTAINS t)
         AND ALL(pt IN $pubTokens WHERE p.name_norm CONTAINS pt)
-      WITH DISTINCT b, a.name AS authorName, p.name AS pubName
-      RETURN b.biblionumber AS biblionumber, authorName, pubName
+      RETURN count(DISTINCT b) AS totalBooks
+    `;
+    breakdownCypher = `
+      MATCH (a:Author)-[:WROTE]->(b:Book)-[:PUBLISHED_BY]->(p:Publisher)
+      WHERE ALL(t IN $authorTokens WHERE a.name_norm CONTAINS t)
+        AND ALL(pt IN $pubTokens WHERE p.name_norm CONTAINS pt)
+      RETURN p.name AS publisher, count(DISTINCT b) AS count
+      ORDER BY count DESC
+      LIMIT 40
+    `;
+    sampleCypher = `
+      MATCH (a:Author)-[:WROTE]->(b:Book)-[:PUBLISHED_BY]->(p:Publisher)
+      WHERE ALL(t IN $authorTokens WHERE a.name_norm CONTAINS t)
+        AND ALL(pt IN $pubTokens WHERE p.name_norm CONTAINS pt)
+      WITH DISTINCT b, collect(DISTINCT a.name) AS authors, collect(DISTINCT p.name) AS pubs
+      RETURN b.biblionumber AS biblionumber, authors[0] AS authorName, pubs[0] AS pubName
       ORDER BY b.publicationyear DESC
-    `
-    : `
+      LIMIT 40
+    `;
+  } else if (authorTokens.length > 0) {
+    countCypher = `
+      MATCH (a:Author)-[:WROTE]->(b:Book)
+      WHERE ALL(t IN $authorTokens WHERE a.name_norm CONTAINS t)
+      RETURN count(DISTINCT b) AS totalBooks
+    `;
+    breakdownCypher = `
+      MATCH (a:Author)-[:WROTE]->(b:Book)-[:PUBLISHED_BY]->(p:Publisher)
+      WHERE ALL(t IN $authorTokens WHERE a.name_norm CONTAINS t)
+      RETURN p.name AS publisher, count(DISTINCT b) AS count
+      ORDER BY count DESC
+      LIMIT 40
+    `;
+    sampleCypher = `
       MATCH (a:Author)-[:WROTE]->(b:Book)
       WHERE ALL(t IN $authorTokens WHERE a.name_norm CONTAINS t)
       OPTIONAL MATCH (b)-[:PUBLISHED_BY]->(p:Publisher)
-      WITH DISTINCT b, a.name AS authorName, coalesce(p.name, '') AS pubName
-      RETURN b.biblionumber AS biblionumber, authorName, pubName
+      WITH DISTINCT b, collect(DISTINCT a.name) AS authors, collect(DISTINCT p.name) AS pubs
+      RETURN b.biblionumber AS biblionumber, authors[0] AS authorName, coalesce(pubs[0], '') AS pubName
       ORDER BY b.publicationyear DESC
+      LIMIT 40
     `;
+  } else if (pubTokens.length > 0) {
+    countCypher = `
+      MATCH (b:Book)-[:PUBLISHED_BY]->(p:Publisher)
+      WHERE ALL(pt IN $pubTokens WHERE p.name_norm CONTAINS pt)
+      RETURN count(DISTINCT b) AS totalBooks
+    `;
+    breakdownCypher = `
+      MATCH (b:Book)-[:PUBLISHED_BY]->(p:Publisher)
+      WHERE ALL(pt IN $pubTokens WHERE p.name_norm CONTAINS pt)
+      RETURN p.name AS publisher, count(DISTINCT b) AS count
+      ORDER BY count DESC
+      LIMIT 40
+    `;
+    sampleCypher = `
+      MATCH (b:Book)-[:PUBLISHED_BY]->(p:Publisher)
+      WHERE ALL(pt IN $pubTokens WHERE p.name_norm CONTAINS pt)
+      OPTIONAL MATCH (a:Author)-[:WROTE]->(b)
+      WITH DISTINCT b, collect(DISTINCT a.name) AS authors, p.name AS pubName
+      RETURN b.biblionumber AS biblionumber, coalesce(authors[0], '') AS authorName, pubName
+      ORDER BY b.publicationyear DESC
+      LIMIT 40
+    `;
+  } else {
+    return {
+      totalBooks: 0,
+      biblionumbers: [],
+      matchedAuthors: [],
+      matchedPublishers: [],
+      publisherBreakdown: [],
+      cypherQuery: "",
+    };
+  }
 
-  const rows = await runCypher<{
-    biblionumber: number;
-    authorName: string;
-    pubName: string;
-  }>(cypherQuery, { authorTokens, pubTokens });
+  const [cntRows, brRows, sampleRows] = await Promise.all([
+    runCypher<{ totalBooks: number }>(countCypher, { authorTokens, pubTokens }),
+    runCypher<{ publisher: string; count: number }>(breakdownCypher, { authorTokens, pubTokens }),
+    runCypher<{ biblionumber: number; authorName: string; pubName: string }>(sampleCypher, {
+      authorTokens,
+      pubTokens,
+    }),
+  ]);
 
+  const totalBooks = Number(cntRows[0]?.totalBooks ?? 0);
   const biblioSet = new Set<number>();
   const authorsSet = new Set<string>();
   const pubsSet = new Set<string>();
-  const pubMap = new Map<string, number>();
 
-  for (const r of rows) {
-    const id = Number(r.biblionumber);
-    if (!biblioSet.has(id)) {
-      biblioSet.add(id);
-      if (r.pubName) {
-        pubMap.set(r.pubName, (pubMap.get(r.pubName) ?? 0) + 1);
-      }
-    }
+  for (const r of sampleRows) {
+    biblioSet.add(Number(r.biblionumber));
     if (r.authorName) authorsSet.add(r.authorName);
     if (r.pubName) pubsSet.add(r.pubName);
   }
+  const publisherBreakdown = brRows
+    .map((r) => ({ publisher: String(r.publisher), count: Number(r.count) }))
+    .filter((p) => p.publisher && p.count > 0);
+  for (const p of publisherBreakdown) pubsSet.add(p.publisher);
 
   return {
-    totalBooks: biblioSet.size,
+    totalBooks,
     biblionumbers: Array.from(biblioSet),
     matchedAuthors: Array.from(authorsSet),
     matchedPublishers: Array.from(pubsSet),
-    publisherBreakdown: Array.from(pubMap.entries())
-      .map(([publisher, count]) => ({ publisher, count }))
-      .sort((a, b) => b.count - a.count),
-    cypherQuery: cypherQuery.replace(/\s+/g, " ").trim(),
+    publisherBreakdown,
+    cypherQuery: countCypher.replace(/\s+/g, " ").trim(),
   };
 }
 

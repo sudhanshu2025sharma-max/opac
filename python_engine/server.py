@@ -49,8 +49,193 @@ QUERY_STOPWORDS = {
     "and", "or", "with", "by", "from", "any", "some", "suggest", "recommend",
     "find", "search", "me", "give", "show", "related", "about", "there", "are",
     "how", "many", "publications", "publication", "student", "students", "please",
-    "need", "looking", "author", "published",
+    "need", "looking", "author", "published", "good", "best",
 }
+
+HINGLISH_STOPWORDS = {
+    "mujhe", "mujhko", "mere", "meri", "mera", "humko", "hame", "hamein",
+    "chahiye", "chaiye", "chahie", "chaahiye", "chahiyen",
+    "ki", "ka", "ke", "ko", "se", "me", "mein", "par", "pe", "per", "tak",
+    "aur", "ya", "hai", "hain", "ho", "tha", "thi", "the",
+    "kya", "kaun", "kitna", "kitni", "kitne",
+    "batao", "bataiye", "dikhao", "dikhaiye", "do", "de", "dena", "dijiye",
+    "koi", "kuch", "acchi", "achi", "achhi", "badhiya", "badiya",
+    "liye", "wala", "wali", "wale", "baare", "bare", "pls",
+    "kitab", "kitaab", "kitaben", "kitabein", "kitaabein", "pustak", "pustaken",
+}
+
+DEVANAGARI_STOPWORDS = {
+    "मुझे", "मुझको", "मेरा", "मेरी", "मेरे", "हमको", "हमें",
+    "चाहिए", "चाहिये", "की", "के", "का", "को", "से", "में", "पर",
+    "और", "या", "है", "हैं", "हो", "था", "थी", "थे",
+    "क्या", "कौन", "कितना", "कितनी", "कितने",
+    "बताओ", "बताइए", "दिखाओ", "दिखाइए", "दो", "दीजिए",
+    "कोई", "कुछ", "अच्छी", "लिए", "वाला", "वाली", "वाले", "बारे",
+    "किताब", "किताबें", "पुस्तक", "पुस्तकें",
+}
+
+ALL_STOPWORDS = QUERY_STOPWORDS | HINGLISH_STOPWORDS | DEVANAGARI_STOPWORDS
+
+HINDI_CONCEPT_HINTS: Dict[str, List[str]] = {
+    "natak": ["plays", "drama"],
+    "katha": ["short", "stories", "fiction"],
+    "kahani": ["short", "stories", "fiction"],
+    "kavita": ["poetry"],
+    "kavya": ["poetry", "hindi", "literature"],
+    "upanyas": ["novel", "fiction"],
+    "itihas": ["history"],
+    "vigyan": ["science"],
+    "ganit": ["mathematics"],
+    "bhautiki": ["physics"],
+    "rasayan": ["chemistry"],
+    "arthshastra": ["economics"],
+    "samajshastra": ["sociology"],
+    "manovigyan": ["psychology"],
+    "darshan": ["philosophy"],
+    "sangeet": ["music"],
+    "paryavaran": ["environment"],
+    "rabindranath": ["tagore"],
+    "ravindranath": ["tagore"],
+}
+
+DEVANAGARI_RE = re.compile(r"[\u0900-\u097F]")
+UNICODE_WORD_RE = re.compile(r"[\u0900-\u097Fa-z0-9+]+", re.IGNORECASE)
+
+DEV_VOWELS = {
+    "अ": "a", "आ": "a", "इ": "i", "ई": "i", "उ": "u", "ऊ": "u",
+    "ऋ": "ri", "ए": "e", "ऐ": "ai", "ओ": "o", "औ": "au", "ऑ": "o", "ऍ": "e",
+}
+DEV_MATRAS = {
+    "ा": "a", "ि": "i", "ी": "i", "ु": "u", "ू": "u",
+    "ृ": "ri", "े": "e", "ै": "ai", "ो": "o", "ौ": "au", "ॉ": "o", "ॅ": "e",
+}
+DEV_CONSONANTS = {
+    "क": "k", "ख": "kh", "ग": "g", "घ": "gh", "ङ": "n",
+    "च": "ch", "छ": "chh", "ज": "j", "झ": "jh", "ञ": "n",
+    "ट": "t", "ठ": "th", "ड": "d", "ढ": "dh", "ण": "n",
+    "त": "t", "थ": "th", "द": "d", "ध": "dh", "न": "n",
+    "प": "p", "फ": "ph", "ब": "b", "भ": "bh", "म": "m",
+    "य": "y", "र": "r", "ल": "l", "व": "v",
+    "श": "sh", "ष": "sh", "स": "s", "ह": "h",
+    "क़": "q", "ख़": "kh", "ग़": "gh", "ज़": "z", "ड़": "d", "ढ़": "dh", "फ़": "f",
+}
+
+
+def contains_devanagari(text: str) -> bool:
+    return bool(DEVANAGARI_RE.search(text))
+
+
+def tokenize_unicode(text: str, min_len: int = 2) -> List[str]:
+    return [t for t in UNICODE_WORD_RE.findall(text.lower()) if len(t) >= min_len]
+
+
+def normalize_devanagari_nasal(word: str) -> str:
+    w = re.sub(r"[\u0928\u0923]\u094D(?=[\u0924-\u0927])", "ं", word)
+    w = re.sub(r"\u092E\u094D(?=[\u092A-\u092D])", "ं", w)
+    return w.replace("\u0901", "ं")
+
+
+def transliterate_devanagari_word(word: str) -> str:
+    chars = list(word)
+    out: List[str] = []
+    i = 0
+    had_prev_virama = False
+    vowels_seen = 0
+    n = len(chars)
+
+    while i < n:
+        ch = chars[i]
+        if i + 1 < n and chars[i + 1] == "़" and (ch + "़") in DEV_CONSONANTS:
+            ch = ch + "़"
+            i += 1
+        if ch in DEV_VOWELS:
+            out.append(DEV_VOWELS[ch])
+            vowels_seen += 1
+            had_prev_virama = False
+        elif ch in DEV_CONSONANTS:
+            c = DEV_CONSONANTS[ch]
+            nxt = chars[i + 1] if i + 1 < n else ""
+            if nxt == "्":
+                out.append(c)
+                i += 1
+                had_prev_virama = True
+            elif nxt in DEV_MATRAS:
+                out.append(c + DEV_MATRAS[nxt])
+                i += 1
+                vowels_seen += 1
+                had_prev_virama = False
+            else:
+                at_end = i == n - 1 or (i + 1 == n - 1 and chars[i + 1] in ("ं", "ँ", "ः"))
+                if at_end and (out or vowels_seen > 0) and not had_prev_virama:
+                    out.append(c)
+                else:
+                    out.append(c + "a")
+                    vowels_seen += 1
+                had_prev_virama = False
+        elif ch in ("ं", "ँ"):
+            nxt = chars[i + 1] if i + 1 < n else ""
+            nxt_c = DEV_CONSONANTS.get(nxt, "")
+            out.append("m" if re.match(r"^(?:[pb]h?|m)$", nxt_c) else "n")
+            had_prev_virama = False
+        elif ch == "ः":
+            out.append("h")
+        elif ch not in ("\u200d", "\u200c") and re.match(r"[a-z0-9]", ch, re.IGNORECASE):
+            out.append(ch.lower())
+        i += 1
+
+    return "".join(out)
+
+
+def expand_indic_variants(token: str, treat_as_indic_roman: bool) -> List[str]:
+    lower = token.lower().strip()
+    if not lower:
+        return []
+    seen = [lower]
+    added = {lower}
+
+    def push(val: str) -> None:
+        if len(val) >= 2 and val not in added:
+            added.add(val)
+            seen.append(val)
+
+    def add_indic_forms(roman: str) -> None:
+        clean = (
+            roman.replace("aa", "a")
+            .replace("ee", "i")
+            .replace("ii", "i")
+            .replace("oo", "u")
+            .replace("uu", "u")
+        )
+        push(clean)
+        for base in (roman, clean):
+            variants = [base]
+            if "v" in base:
+                variants.append(base.replace("v", "b"))
+            if "w" in base:
+                variants.append(base.replace("w", "b"))
+            if "b" in base:
+                variants.append(base.replace("b", "v"))
+            for v in variants:
+                push(v)
+                if v.endswith("nath") and len(v) >= 8:
+                    push(v[:-4])
+                elif v.endswith(("ravindra", "rabindra")):
+                    push(v + "nath")
+
+    if contains_devanagari(lower):
+        push(normalize_devanagari_nasal(lower))
+        roman = transliterate_devanagari_word(lower)
+        push(roman)
+        if roman:
+            add_indic_forms(roman)
+    elif (
+        treat_as_indic_roman
+        or lower.startswith(("ravindr", "rabindr"))
+        or lower.endswith(("natak", "nath", "chandra", "bharati", "sangeet", "lekhankan"))
+    ):
+        add_indic_forms(lower)
+
+    return seen
 
 ABBR_MAP = {
     "cs": "computer science",
@@ -201,14 +386,19 @@ class SearchEngineState:
             doc_tf: Dict[str, Counter] = {}
             seen_in_doc = set()
             for fname, txt in fields_raw.items():
-                toks = re.findall(r"[a-z0-9]{2,}", txt.lower())
+                raw_field_toks = tokenize_unicode(txt, 2)
+                toks: List[str] = []
+                for ft in raw_field_toks:
+                    toks.append(ft)
+                    if contains_devanagari(ft):
+                        toks.extend(v for v in expand_indic_variants(ft, True) if v != ft)
                 c = Counter(toks)
                 doc_tf[fname] = c
-                self.avg_dl[fname] += len(toks)
+                self.avg_dl[fname] += len(raw_field_toks)
                 seen_in_doc.update(c.keys())
                 if fname in ("title", "subtitle", "subjects", "authors", "publisher_series"):
-                    for t in toks:
-                        if len(t) >= 3 and not t.isdigit():
+                    for t in raw_field_toks:
+                        if len(t) >= 3 and not t.isdigit() and not contains_devanagari(t):
                             self.vocab[t] += 1
             for t in seen_in_doc:
                 self.df[t] += 1
@@ -237,7 +427,7 @@ class SearchEngineState:
         b_param = 0.65
 
         clean_terms = list(dict.fromkeys([
-            t.lower() for t in terms if len(t) >= 2 and t.lower() not in QUERY_STOPWORDS
+            t.lower() for t in terms if len(t) >= 2 and t.lower() not in ALL_STOPWORDS
         ]))
         if not clean_terms:
             return []
@@ -309,7 +499,7 @@ class SearchEngineState:
         # Build 768-dim compositional vector from indexed term_vectors (zero external quota!)
         words = [
             w for w in re.findall(r"[a-z0-9]{2,}", query_text.lower())
-            if len(w) >= 3 and not w.isdigit() and w not in QUERY_STOPWORDS
+            if len(w) >= 3 and not w.isdigit() and w not in ALL_STOPWORDS
         ]
         bigrams = [f"{words[i]} {words[i+1]}" for i in range(len(words) - 1)]
         candidates = bigrams + words
@@ -496,8 +686,12 @@ def check_did_you_mean(query: str) -> Optional[str]:
     changed = False
     out = []
     for raw in words:
-        clean = re.sub(r"[^a-z0-9]", "", raw.lower())
-        if len(clean) < 4 or clean.isdigit() or clean in QUERY_STOPWORDS or clean in ENGINE.vocab:
+        raw_lower = raw.lower()
+        if contains_devanagari(raw_lower) or raw_lower in ALL_STOPWORDS:
+            out.append(raw)
+            continue
+        clean = re.sub(r"[^a-z0-9]", "", raw_lower)
+        if len(clean) < 4 or clean.isdigit() or clean in ALL_STOPWORDS or clean in ENGINE.vocab:
             out.append(raw)
             continue
         best = None
@@ -557,15 +751,40 @@ def search():
     did_you_mean = check_did_you_mean(query)
     effective_query = did_you_mean or query
 
-    raw_tokens = re.findall(r"[a-z0-9+]{2,}", effective_query.lower())
+    raw_tokens = tokenize_unicode(effective_query, 1)
+    has_devanagari = contains_devanagari(effective_query)
+    has_hinglish = any(
+        t in HINGLISH_STOPWORDS
+        or t in HINDI_CONCEPT_HINTS
+        or t.startswith(("ravindr", "rabindr"))
+        for t in raw_tokens
+    )
+    treat_as_indic = has_devanagari or has_hinglish
+    core_tokens = [t for t in raw_tokens if len(t) >= 2 and t not in ALL_STOPWORDS] or [
+        t for t in raw_tokens if len(t) >= 2
+    ]
+
     expanded_tokens: List[str] = []
-    for t in raw_tokens:
-        if t in QUERY_STOPWORDS:
-            continue
+    concept_tokens: List[str] = []
+    query_groups: List[List[str]] = []
+    for t in core_tokens:
         if t in ABBR_MAP:
-            expanded_tokens.extend(ABBR_MAP[t].split())
-        else:
-            expanded_tokens.append(t)
+            exp = ABBR_MAP[t].split()
+            expanded_tokens.extend(exp)
+            concept_tokens.extend(exp)
+            query_groups.append([t, *exp])
+            continue
+        variants = expand_indic_variants(t, treat_as_indic)
+        expanded_tokens.extend(variants)
+        query_groups.append(variants)
+        for v in variants:
+            if not contains_devanagari(v):
+                concept_tokens.append(v)
+            if v in HINDI_CONCEPT_HINTS:
+                concept_tokens.extend(HINDI_CONCEPT_HINTS[v])
+
+    expanded_tokens = list(dict.fromkeys(expanded_tokens))
+    concept_tokens = list(dict.fromkeys(concept_tokens))
 
     prefer_tb = any(w in effective_query.lower() for w in ["btech", "student", "undergraduate", "textbook", "course"])
     class_prefixes = []
@@ -578,8 +797,9 @@ def search():
     seed_ids = [h[0] for h in exact_hits[:3]] + [h[0] for h in bm25_hits[:4]]
 
     if strategy != "bm25f":
-        vec_hits, vec_source = ENGINE.semantic_search(" ".join(expanded_tokens) or effective_query, seed_ids, limit=45)
-        graph_hits = ENGINE.graph_rag_search(expanded_tokens, class_prefixes, None, prefer_tb, limit=45) if (strategy == "hybrid" and enable_graph) else []
+        vec_hits, vec_source = ENGINE.semantic_search(" ".join(concept_tokens) or effective_query, seed_ids, limit=45)
+        graph_keywords = list(dict.fromkeys([*expanded_tokens, *concept_tokens]))
+        graph_hits = ENGINE.graph_rag_search(graph_keywords, class_prefixes, None, prefer_tb, limit=45) if (strategy == "hybrid" and enable_graph) else []
     else:
         vec_hits, vec_source = [], "none"
         graph_hits = []
@@ -647,19 +867,22 @@ def search():
         if filters.get("yearTo") and rec["publicationyear"] > int(filters["yearTo"]):
             continue
 
-        # Title match %
-        core_q = [t for t in raw_tokens if t not in QUERY_STOPWORDS] or raw_tokens
-        title_words = re.findall(r"[a-z0-9]+", rec["title"].lower())
-        sub_words = re.findall(r"[a-z0-9]+", rec["subtitle"].lower())
+        # Title match % (Unicode + Indic transliteration aware)
+        title_words = tokenize_unicode(rec["title"], 1)
+        sub_words = tokenize_unicode(rec["subtitle"], 1)
         matched_w = 0.0
-        for qt in core_q:
-            if qt in title_words:
-                matched_w += 1.0
-            elif any(tw.startswith(qt) for tw in title_words):
-                matched_w += 0.85
-            elif qt in sub_words:
-                matched_w += 0.55
-        title_pct = min(100, round((matched_w / max(1, len(core_q))) * 95)) if matched_w > 0 else 0
+        for group in query_groups:
+            best_w = 0.0
+            for qt in group:
+                if qt in title_words:
+                    best_w = 1.0
+                    break
+                if any(tw.startswith(qt) or (len(qt) >= 4 and qt in tw) for tw in title_words):
+                    best_w = max(best_w, 0.85)
+                elif qt in sub_words or any(sw.startswith(qt) for sw in sub_words):
+                    best_w = max(best_w, 0.55)
+            matched_w += best_w
+        title_pct = min(100, round((matched_w / max(1, len(query_groups))) * 95)) if matched_w > 0 else 0
 
         rrf = (
             (1.15 / (rrf_k + b["bm25_rank"]) if b["bm25_rank"] else 0.0)

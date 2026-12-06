@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import Link from "next/link";
 import { AnimatePresence, motion } from "motion/react";
 import { ArrowUpRight, BookMarked, ExternalLink, Network, X } from "lucide-react";
+import { startBookNavigation } from "@/components/BookRouteLoader";
 import LatticeLoader from "@/components/reactbits/LatticeLoader";
 import type { BookNeighborhood } from "@/lib/types";
 
@@ -53,7 +54,7 @@ export function BookDetailModal({ biblionumber, onClose, onSelectBook }: BookDet
           exit={{ opacity: 0 }}
           transition={{ duration: 0.18 }}
           onClick={onClose}
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4 backdrop-blur-sm"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 p-2.5 backdrop-blur-sm sm:p-4"
         >
           <motion.div
             initial={{ opacity: 0, scale: 0.97, y: 10 }}
@@ -61,19 +62,21 @@ export function BookDetailModal({ biblionumber, onClose, onSelectBook }: BookDet
             exit={{ opacity: 0, scale: 0.97, y: 10 }}
             transition={{ duration: 0.22, ease: "easeOut" }}
             onClick={(e) => e.stopPropagation()}
-            className="glass-panel max-h-[90vh] w-full max-w-3xl overflow-y-auto rounded-2xl bg-white/95 shadow-2xl"
+            className="glass-panel max-h-[92vh] w-full max-w-3xl overflow-y-auto rounded-2xl bg-white/88 shadow-2xl"
           >
-            <div className="sticky top-0 z-10 flex items-center justify-between border-b border-slate-200/80 bg-white/90 px-6 py-4 backdrop-blur-md">
-              <div className="flex items-center gap-2 text-sm font-semibold text-slate-900">
-                <BookMarked className="h-4 w-4 text-[#0f2942]" />
-                <span>Book Details & Related Titles</span>
+            <div className="sticky top-0 z-10 flex items-center justify-between gap-2 border-b border-slate-200/80 bg-white/85 px-4 py-3 backdrop-blur-xl sm:px-6 sm:py-4">
+              <div className="flex min-w-0 items-center gap-2 text-xs font-semibold text-slate-900 sm:text-sm">
+                <BookMarked className="h-4 w-4 shrink-0 text-[#0f2942]" />
+                <span className="truncate">Book Details & Related Titles</span>
               </div>
-              <div className="flex items-center gap-2">
+              <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
                 <Link
                   href={`/books/${biblionumber}`}
+                  onClick={() => startBookNavigation(data?.book.title)}
                   className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs font-semibold text-[#0f2942] transition hover:bg-slate-100"
                 >
-                  Open Full Page
+                  <span className="hidden sm:inline">Open Full Page</span>
+                  <span className="sm:hidden">Full Page</span>
                   <ArrowUpRight className="h-3.5 w-3.5" />
                 </Link>
                 <button
@@ -85,7 +88,7 @@ export function BookDetailModal({ biblionumber, onClose, onSelectBook }: BookDet
               </div>
             </div>
 
-            <div className="p-6">
+            <div className="p-4 sm:p-6">
               {loading && (
                 <div className="flex items-center justify-center py-12">
                   <LatticeLoader
@@ -106,34 +109,36 @@ export function BookDetailModal({ biblionumber, onClose, onSelectBook }: BookDet
 
               {!loading && data && (
                 <div className="space-y-6">
-                  <div className="flex gap-5">
+                  <div className="flex items-start gap-4 sm:gap-5">
                     {data.book.cover_url && !imgError ? (
                       <img
                         src={data.book.cover_url}
                         alt={data.book.title}
                         onError={() => setImgError(true)}
-                        className="h-38 w-26 shrink-0 rounded-xl border border-slate-200 object-cover shadow-sm"
+                        className="h-32 w-22 shrink-0 rounded-xl border border-slate-200 object-cover shadow-sm sm:h-38 sm:w-26"
                       />
                     ) : (
-                      <div className="flex h-38 w-26 shrink-0 flex-col justify-between rounded-xl border border-slate-200 bg-slate-100 p-3">
+                      <div className="flex h-32 w-22 shrink-0 flex-col justify-between rounded-xl border border-slate-200 bg-slate-100 p-2.5 sm:h-38 sm:w-26 sm:p-3">
                         <div className="h-1 w-8 rounded-xs bg-[#0f2942]" />
                         <p className="line-clamp-4 font-serif text-[11px] font-semibold text-slate-900">
                           {data.book.title}
                         </p>
-                        <span className="font-mono text-[9px] text-slate-500">
+                        <span className="truncate font-mono text-[9px] text-slate-500">
                           {data.book.cn_class || "BOOK"}
                         </span>
                       </div>
                     )}
 
-                    <div>
-                      <h2 className="font-serif text-xl font-bold text-slate-900">
+                    <div className="min-w-0 flex-1">
+                      <h2 className="break-words font-serif text-lg font-bold text-slate-900 sm:text-xl">
                         {data.book.title}
                       </h2>
                       {data.book.subtitle && (
-                        <p className="mt-0.5 text-sm text-slate-600">{data.book.subtitle}</p>
+                        <p className="mt-0.5 break-words text-xs text-slate-600 sm:text-sm">
+                          {data.book.subtitle}
+                        </p>
                       )}
-                      <p className="mt-2 text-sm font-medium text-[#0f2942]">
+                      <p className="mt-2 break-words text-sm font-medium text-[#0f2942]">
                         {data.book.all_authors || "Unknown Author"}
                       </p>
                       <p className="mt-1 text-xs text-slate-500">
@@ -143,7 +148,7 @@ export function BookDetailModal({ biblionumber, onClose, onSelectBook }: BookDet
                     </div>
                   </div>
 
-                  <div className="grid grid-cols-2 gap-3 rounded-xl border border-slate-200/80 bg-slate-50/80 p-4 text-xs sm:grid-cols-3">
+                  <div className="grid grid-cols-1 gap-3 rounded-xl border border-slate-200/80 bg-slate-50/80 p-3.5 text-xs sm:grid-cols-2 sm:p-4 md:grid-cols-3">
                     <div>
                       <span className="text-slate-500">Call Number</span>
                       <p className="mt-0.5 font-mono font-semibold text-slate-900">

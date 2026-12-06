@@ -14,6 +14,8 @@ import {
   Network,
   XCircle,
 } from "lucide-react";
+import { AuroraBackdrop } from "@/components/AuroraBackdrop";
+import { startBookNavigation } from "@/components/BookRouteLoader";
 import { LibraryLogo } from "@/components/LibraryLogo";
 import { BookDetailPageSkeleton } from "@/components/Skeletons";
 import SpotlightCard from "@/components/reactbits/SpotlightCard";
@@ -96,8 +98,9 @@ export default function BookDetailPage() {
   }
 
   return (
-    <div className="min-h-screen text-slate-900">
-      <header className="sticky top-0 z-30 border-b border-slate-200/70 bg-white/75 backdrop-blur-xl">
+    <div className="relative min-h-screen overflow-x-hidden text-slate-900">
+      <AuroraBackdrop />
+      <header className="sticky top-0 z-30 border-b border-white/75 bg-white/76 backdrop-blur-xl">
         <div className="mx-auto flex max-w-6xl items-center justify-between px-4 py-3 sm:px-6">
           <Link href="/" className="flex items-center gap-2.5">
             <LibraryLogo size={34} />
@@ -137,21 +140,21 @@ export default function BookDetailPage() {
           initial={{ opacity: 0, y: 10 }}
           animate={{ opacity: 1, y: 0 }}
           transition={{ duration: 0.3 }}
-          className="mx-auto max-w-5xl space-y-6 px-4 py-8 sm:px-6"
+          className="relative z-10 mx-auto max-w-5xl space-y-5 px-3 py-5 sm:space-y-6 sm:px-6 sm:py-8"
         >
-          <div className="glass-panel rounded-3xl p-6 sm:p-8">
-            <div className="flex flex-col gap-6 sm:flex-row">
+          <div className="glass-panel rounded-2xl p-4 sm:rounded-3xl sm:p-8">
+            <div className="flex flex-col gap-5 sm:flex-row sm:gap-6">
               {/* Larger Cover */}
-              <div className="shrink-0">
+              <div className="mx-auto shrink-0 sm:mx-0">
                 {data.book.cover_url && !imgError ? (
                   <img
                     src={data.book.cover_url}
                     alt={data.book.title}
                     onError={() => setImgError(true)}
-                    className="h-72 w-48 rounded-2xl border border-slate-200 object-cover shadow-md"
+                    className="h-56 w-38 rounded-2xl border border-white/80 object-cover shadow-md sm:h-72 sm:w-48"
                   />
                 ) : (
-                  <div className="flex h-72 w-48 flex-col justify-between rounded-2xl border border-slate-300 bg-slate-100 p-4">
+                  <div className="flex h-56 w-38 flex-col justify-between rounded-2xl border border-slate-200/80 bg-white/75 p-4 sm:h-72 sm:w-48">
                     <div className="h-1.5 w-12 bg-[#0f2942]" />
                     <p className="line-clamp-5 font-serif text-base font-bold text-slate-950">
                       {data.book.title}
@@ -232,16 +235,16 @@ export default function BookDetailPage() {
             </div>
 
             {/* Metadata Grid */}
-            <div className="mt-8 grid grid-cols-2 gap-3 rounded-2xl border border-slate-200/80 bg-slate-50/75 p-4 text-xs sm:grid-cols-3">
-              <div>
+            <div className="mt-6 grid grid-cols-1 gap-3 rounded-2xl border border-white/70 bg-white/55 p-3.5 text-xs sm:mt-8 sm:grid-cols-2 sm:p-4 md:grid-cols-3">
+              <div className="min-w-0">
                 <span className="text-slate-500">Call Number</span>
-                <p className="mt-0.5 font-mono font-semibold text-slate-900">
+                <p className="mt-0.5 break-words font-mono font-semibold text-slate-900">
                   {data.book.call_numbers || "N/A"}
                 </p>
               </div>
-              <div>
+              <div className="min-w-0">
                 <span className="text-slate-500">ISBN</span>
-                <p className="mt-0.5 font-mono text-slate-900">{data.book.isbn || "N/A"}</p>
+                <p className="mt-0.5 break-all font-mono text-slate-900">{data.book.isbn || "N/A"}</p>
               </div>
               <div>
                 <span className="text-slate-500">Classification</span>
@@ -338,7 +341,11 @@ export default function BookDetailPage() {
               </h2>
               <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
                 {data.relatedBooks.map((rel) => (
-                  <Link key={rel.biblionumber} href={`/books/${rel.biblionumber}`}>
+                  <Link
+                    key={rel.biblionumber}
+                    href={`/books/${rel.biblionumber}`}
+                    onClick={() => startBookNavigation(rel.title)}
+                  >
                     <SpotlightCard
                       theme="light"
                       spotlightColor="rgba(14, 165, 233, 0.14)"

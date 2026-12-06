@@ -1,6 +1,8 @@
 # LibGraph RAG — Hybrid Library OPAC & GraphRAG Copilot
 
-A lightweight, serverless Library Information Retrieval & Discovery pipeline designed to replace rigid keyword-only OPACs. Combines **Turso (LibSQL)** native **FTS5 BM25F** + **768-dim DiskANN Vector Embeddings**, **Neo4j AuraDB GraphRAG**, and **Gemini** (`gemini-3.5-flash-lite` + `gemini-embedding-001`), deployable directly to **Vercel**.
+A lightweight, serverless Library Information Retrieval & Discovery pipeline designed to replace rigid keyword-only OPACs. Combines **Turso (LibSQL)** native **FTS5 BM25F** + **768-dim DiskANN Vector Embeddings**, **Neo4j AuraDB GraphRAG**, an optional local **Python NumPy/FastEmbed Engine**, and **Gemini** (`gemini-3.5-flash-lite`), deployable directly to **Vercel**.
+
+For the complete 6-volume deep technical documentation suite (covering BM25/BM25F, Embeddings & Cosine Similarity, Knowledge Graph architecture, codebase file graph, solved issues, and 300k scaling), see **[docs/README.md](docs/README.md)**.
 
 ---
 

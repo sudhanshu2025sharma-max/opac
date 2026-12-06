@@ -1,4 +1,9 @@
 import { createClient, type Client, type InValue } from "@libsql/client";
+import {
+  containsDevanagari,
+  isQueryStopword,
+  tokenizeUnicode,
+} from "./multilingual";
 import type {
   AccessPointField,
   AggregationResult,
@@ -114,27 +119,20 @@ function buildFilterWhere(filters?: SearchFilters): { sql: string; args: InValue
 }
 
 export function normalizeTokens(text: string): string[] {
-  return text
-    .toLowerCase()
-    .replace(/[^a-z0-9\s]/g, " ")
-    .split(/\s+/)
-    .map((t) => t.trim())
-    .filter((t) => t.length >= 1);
+  return tokenizeUnicode(text, 1);
 }
-
-const FTS_STOPWORDS = new Set([
-  "a", "an", "the", "of", "on", "in", "for", "to", "and", "or", "with", "by",
-  "from", "any", "some", "books", "book", "want", "suggest", "recommend",
-  "find", "search", "me", "give", "show", "related", "about", "there", "are",
-  "how", "many", "publications", "publication", "student", "students",
-]);
 
 function extractSearchTerms(terms: string[]): string[] {
   const cleaned = terms
-    .flatMap((t) => t.toLowerCase().replace(/[^a-z0-9.\-:\s]/g, " ").split(/\s+/))
+    .flatMap((t) =>
+      t
+        .toLowerCase()
+        .replace(/[^\u0900-\u097Fa-z0-9.\-:\s]/g, " ")
+        .split(/\s+/)
+    )
     .map((t) => t.replace(/^[.\-:]+|[.\-:]+$/g, ""))
-    .filter((t) => t.length >= 2 && !FTS_STOPWORDS.has(t));
-  return Array.from(new Set(cleaned)).slice(0, 12);
+    .filter((t) => t.length >= 2 && !isQueryStopword(t));
+  return Array.from(new Set(cleaned)).slice(0, 16);
 }
 
 function mapFieldToFtsColumn(field?: AccessPointField): string | null {
@@ -482,6 +480,11 @@ export async function exactAccessPointSearch(
     args.push(`%${q.toLowerCase()}%`);
   }
 
+  if (containsDevanagari(q)) {
+    clauses.push("b.title LIKE ? OR b.subtitle LIKE ?");
+    args.push(`%${q}%`, `%${q}%`);
+  }
+
   if (clauses.length === 0) return [];
 
   const sql = `
@@ -512,19 +515,25 @@ export async function getBookByBiblionumber(id: number): Promise<BookRecord | nu
 }
 
 export async function sqlAggregateAuthorPublisher(
-  authorQuery: string,
+  authorQuery?: string | null,
   publisherQuery?: string | null
 ): Promise<Omit<AggregationResult, "cypherQuery" | "source">> {
   const db = getTursoClient();
-  const authorTokens = normalizeTokens(authorQuery);
+  const authorTokens = authorQuery ? normalizeTokens(authorQuery) : [];
   const pubTokens = publisherQuery ? normalizeTokens(publisherQuery) : [];
 
   const whereParts: string[] = [];
   const args: InValue[] = [];
 
   if (authorTokens.length > 0) {
-    const authorCond = authorTokens.map(() => "b.authors_norm LIKE ?").join(" AND ");
-    whereParts.push(`(${authorCond})`);
+    // Match both normalized MARC 100a/700a authors AND MARC 245c statement_of_responsibility
+    // (where Koha often lists co-authors, editors, or translators omitted from 700a).
+    const normCond = authorTokens.map(() => "b.authors_norm LIKE ?").join(" AND ");
+    const stmtCond = authorTokens
+      .map(() => "LOWER(b.statement_of_responsibility) LIKE ?")
+      .join(" AND ");
+    whereParts.push(`((${normCond}) OR (${stmtCond}))`);
+    args.push(...authorTokens.map((t) => `%${t}%`));
     args.push(...authorTokens.map((t) => `%${t}%`));
   }
 
@@ -535,30 +544,53 @@ export async function sqlAggregateAuthorPublisher(
   }
 
   const whereClause = whereParts.length > 0 ? `WHERE ${whereParts.join(" AND ")}` : "WHERE 1=0";
-  const sqlQuery = `
+
+  const countSql = `
+    SELECT COUNT(*) AS total_books,
+           COALESCE(SUM(b.holdings_count), 0) AS total_copies,
+           COALESCE(SUM(b.available_holdings_count), 0) AS avail_copies
+    FROM books b
+    ${whereClause}
+  `;
+  const breakdownSql = `
+    SELECT b.publishercode AS publisher, COUNT(*) AS cnt
+    FROM books b
+    ${whereClause}
+    GROUP BY b.publishercode
+    ORDER BY cnt DESC
+    LIMIT 40
+  `;
+  const sampleSql = `
     SELECT ${BOOK_SELECT_COLS}
     FROM books b
     ${whereClause}
     ORDER BY b.publicationyear DESC, b.title ASC
-    LIMIT 200
+    LIMIT 50
   `;
 
-  const res = await db.execute({ sql: sqlQuery, args });
-  const books = res.rows.map((r) => mapRowToBook(r as Record<string, unknown>));
+  const [countRes, breakdownRes, sampleRes] = await Promise.all([
+    db.execute({ sql: countSql, args }),
+    db.execute({ sql: breakdownSql, args }),
+    db.execute({ sql: sampleSql, args }),
+  ]);
 
-  const pubCounts = new Map<string, number>();
+  const books = sampleRes.rows.map((r) => mapRowToBook(r as Record<string, unknown>));
+  const totalBooks = Number(countRes.rows[0]?.total_books ?? books.length);
+  const totalCopies = Number(countRes.rows[0]?.total_copies ?? 0);
+  const availableCopies = Number(countRes.rows[0]?.avail_copies ?? 0);
+
+  const publisherBreakdown = breakdownRes.rows
+    .map((r) => ({
+      publisher: String(r.publisher ?? "").trim(),
+      count: Number(r.cnt ?? 0),
+    }))
+    .filter((p) => p.publisher && p.count > 0);
+
   const matchedAuthorsSet = new Set<string>();
-  const matchedPublishersSet = new Set<string>();
-  let totalCopies = 0;
-  let availableCopies = 0;
+  const matchedPublishersSet = new Set<string>(publisherBreakdown.map((p) => p.publisher));
 
   for (const b of books) {
-    totalCopies += b.holdings_count;
-    availableCopies += b.available_holdings_count;
-    if (b.publishercode) {
-      matchedPublishersSet.add(b.publishercode);
-      pubCounts.set(b.publishercode, (pubCounts.get(b.publishercode) ?? 0) + 1);
-    }
+    if (b.publishercode) matchedPublishersSet.add(b.publishercode);
     for (const a of b.all_authors.split("|")) {
       const trimmed = a.trim();
       if (!trimmed) continue;
@@ -569,20 +601,16 @@ export async function sqlAggregateAuthorPublisher(
     }
   }
 
-  const publisherBreakdown = Array.from(pubCounts.entries())
-    .map(([publisher, count]) => ({ publisher, count }))
-    .sort((a, b) => b.count - a.count);
-
   return {
-    authorQuery,
+    authorQuery: authorQuery ?? null,
     publisherQuery: publisherQuery ?? null,
-    totalBooks: books.length,
+    totalBooks,
     totalCopies,
     availableCopies,
     matchedAuthors: Array.from(matchedAuthorsSet),
     matchedPublishers: Array.from(matchedPublishersSet),
     publisherBreakdown,
-    sqlQuery: sqlQuery.replace(/\s+/g, " ").trim(),
+    sqlQuery: countSql.replace(/\s+/g, " ").trim(),
     books,
   };
 }

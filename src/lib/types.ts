@@ -138,7 +138,7 @@ export interface PublisherBreakdownItem {
 }
 
 export interface AggregationResult {
-  authorQuery: string;
+  authorQuery: string | null;
   publisherQuery: string | null;
   totalBooks: number;
   totalCopies: number;

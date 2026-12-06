@@ -6,6 +6,13 @@ import {
 } from "./admin-telemetry";
 import { enrichAndCacheBookCovers } from "./covers";
 import { planLibraryQuery, synthesizeLibraryAnswer } from "./gemini";
+import {
+  ABBREVIATION_MAP,
+  analyzeMultilingualQuery,
+  containsDevanagari,
+  isQueryStopword,
+  tokenizeUnicode,
+} from "./multilingual";
 import { graphCountAuthorBooks, graphRagExpand } from "./neo4j";
 import {
   bm25fSearch,
@@ -51,14 +58,6 @@ interface CandidateBucket {
 
 const RRF_K = 40;
 
-const QUERY_STOPWORDS = new Set([
-  "i", "want", "books", "book", "on", "in", "of", "for", "to", "the", "a", "an",
-  "and", "or", "with", "by", "from", "any", "some", "suggest", "recommend",
-  "find", "search", "me", "give", "show", "related", "about", "there", "are",
-  "how", "many", "publications", "publication", "student", "students", "please",
-  "need", "looking", "author", "published",
-]);
-
 function levenshtein(a: string, b: string): number {
   const m = a.length;
   const n = b.length;
@@ -82,74 +81,73 @@ function levenshtein(a: string, b: string): number {
 
 /**
  * Computes how strongly a book's Title (+ Subtitle) matches the user's query (0-100%).
+ * Supports English, Devanagari script, transliterated Hindi, and Hinglish phrasing.
  */
 export function computeTitleMatchPercent(
   query: string,
   title: string,
   subtitle: string
 ): number {
-  const rawTokens = query
-    .toLowerCase()
-    .replace(/[^a-z0-9\s]/g, " ")
-    .split(/\s+/)
-    .filter((t) => t.length >= 2);
-
-  const coreTokens = rawTokens.filter((t) => !QUERY_STOPWORDS.has(t));
-  const qTokens = coreTokens.length > 0 ? coreTokens : rawTokens;
-  if (qTokens.length === 0) return 0;
+  const ml = analyzeMultilingualQuery(query);
+  const groups = ml.queryTermGroups;
+  if (groups.length === 0) return 0;
 
   const titleLower = title.toLowerCase();
-  const subLower = subtitle.toLowerCase();
-  const titleWords = titleLower
-    .replace(/[^a-z0-9\s]/g, " ")
-    .split(/\s+/)
-    .filter(Boolean);
-  const subWords = subLower
-    .replace(/[^a-z0-9\s]/g, " ")
-    .split(/\s+/)
-    .filter(Boolean);
+  const titleWords = tokenizeUnicode(title, 1);
+  const subWords = tokenizeUnicode(subtitle, 1);
 
   if (titleWords.length === 0) return 0;
 
-  // Exact core phrase check
-  const corePhrase = qTokens.join(" ");
+  const corePhrase = ml.coreTokens.join(" ");
   if (corePhrase.length >= 3 && titleLower === corePhrase) return 100;
 
   let matchedWeight = 0;
   let exactTitleWordHits = 0;
 
-  for (const qt of qTokens) {
-    if (titleWords.includes(qt)) {
-      matchedWeight += 1.0;
-      exactTitleWordHits += 1;
-      continue;
+  for (const variants of groups) {
+    let bestWeight = 0;
+    let bestExact = 0;
+
+    for (const qt of variants) {
+      if (titleWords.includes(qt)) {
+        bestWeight = 1.0;
+        bestExact = 1.0;
+        break;
+      }
+      if (titleWords.some((tw) => tw.startsWith(qt) || (qt.length >= 4 && tw.includes(qt)))) {
+        bestWeight = Math.max(bestWeight, 0.88);
+        bestExact = Math.max(bestExact, 0.82);
+        continue;
+      }
+      if (
+        !containsDevanagari(qt) &&
+        qt.length >= 4 &&
+        titleWords.some((tw) => !containsDevanagari(tw) && tw.length >= 4 && levenshtein(qt, tw) <= 1)
+      ) {
+        bestWeight = Math.max(bestWeight, 0.72);
+        continue;
+      }
+      if (subWords.includes(qt) || subWords.some((sw) => sw.startsWith(qt))) {
+        bestWeight = Math.max(bestWeight, 0.55);
+      }
     }
-    if (titleWords.some((tw) => tw.startsWith(qt) || (qt.length >= 4 && tw.includes(qt)))) {
-      matchedWeight += 0.85;
-      exactTitleWordHits += 0.8;
-      continue;
-    }
-    if (
-      qt.length >= 4 &&
-      titleWords.some((tw) => tw.length >= 4 && levenshtein(qt, tw) <= 1)
-    ) {
-      matchedWeight += 0.72;
-      continue;
-    }
-    if (subWords.includes(qt) || subWords.some((sw) => sw.startsWith(qt))) {
-      matchedWeight += 0.55;
-    }
+
+    matchedWeight += bestWeight;
+    exactTitleWordHits += bestExact;
   }
 
-  const coverage = matchedWeight / qTokens.length;
+  const coverage = matchedWeight / groups.length;
   if (coverage <= 0) return 0;
 
-  // Precision bonus: concise titles focused on query words rank closer to 100%
-  const nonStopTitleWords = titleWords.filter((w) => !QUERY_STOPWORDS.has(w));
-  const precision =
-    nonStopTitleWords.length > 0
-      ? Math.min(1, exactTitleWordHits / Math.max(1, nonStopTitleWords.length))
-      : 0;
+  // Deduplicate bilingual title halves (e.g. "Romanized(Devanagari)") for precision scaling
+  const nonStopTitleWords = titleWords.filter((w) => !isQueryStopword(w));
+  const latinOnlyCount = nonStopTitleWords.filter((w) => !containsDevanagari(w)).length;
+  const effectiveTitleLen =
+    latinOnlyCount > 0 && latinOnlyCount < nonStopTitleWords.length
+      ? Math.max(1, latinOnlyCount)
+      : Math.max(1, nonStopTitleWords.length);
+
+  const precision = Math.min(1, exactTitleWordHits / effectiveTitleLen);
   const phraseBonus = corePhrase.length >= 4 && titleLower.includes(corePhrase) ? 0.12 : 0;
 
   const rawPct = (coverage * 0.78 + precision * 0.22 + phraseBonus) * 100;
@@ -160,17 +158,20 @@ async function resolveDidYouMean(
   userQuery: string,
   planDidYouMean: string | null
 ): Promise<string | null> {
-  // 1. Fast catalog vocabulary spell-check
   const vocab = await getCatalogVocabulary().catch(() => new Map<string, number>());
   const words = userQuery.trim().split(/\s+/);
   let changed = false;
 
   const fixedWords = words.map((rawWord) => {
-    const clean = rawWord.toLowerCase().replace(/[^a-z0-9]/g, "");
+    const rawLower = rawWord.toLowerCase();
+    if (containsDevanagari(rawLower) || isQueryStopword(rawLower)) {
+      return rawWord;
+    }
+    const clean = rawLower.replace(/[^a-z0-9]/g, "");
     if (
       clean.length < 4 ||
       /^\d+$/.test(clean) ||
-      QUERY_STOPWORDS.has(clean) ||
+      isQueryStopword(clean) ||
       vocab.has(clean)
     ) {
       return rawWord;
@@ -725,7 +726,7 @@ export async function runHybridSearch(params: {
 }
 
 export async function runExactAggregation(
-  authorQuery: string,
+  authorQuery?: string | null,
   publisherQuery?: string | null
 ): Promise<AggregationResult> {
   const [sqlAgg, graphAgg] = await Promise.all([
@@ -745,9 +746,9 @@ export async function runExactAggregation(
   }
 
   const sqlIds = new Set(sqlAgg.books.map((b) => b.biblionumber));
-  const extraIds = graphAgg.biblionumbers.filter((id) => !sqlIds.has(id));
+  const extraIds = graphAgg.biblionumbers.filter((id) => !sqlIds.has(id)).slice(0, 20);
   const extraBooks = extraIds.length > 0 ? await getBooksByBiblionumbers(extraIds) : [];
-  const allBooks = [...sqlAgg.books, ...extraBooks];
+  const sampleBooks = [...sqlAgg.books, ...extraBooks];
 
   const mergedAuthors = Array.from(
     new Set([...graphAgg.matchedAuthors, ...sqlAgg.matchedAuthors])
@@ -757,11 +758,11 @@ export async function runExactAggregation(
   );
 
   return {
-    authorQuery,
+    authorQuery: authorQuery ?? null,
     publisherQuery: publisherQuery ?? null,
-    totalBooks: allBooks.length,
-    totalCopies: allBooks.reduce((s, b) => s + b.holdings_count, 0),
-    availableCopies: allBooks.reduce((s, b) => s + b.available_holdings_count, 0),
+    totalBooks: Math.max(sqlAgg.totalBooks, graphAgg.totalBooks),
+    totalCopies: sqlAgg.totalCopies,
+    availableCopies: sqlAgg.availableCopies,
     matchedAuthors: mergedAuthors,
     matchedPublishers: mergedPublishers,
     publisherBreakdown:
@@ -771,60 +772,26 @@ export async function runExactAggregation(
     source: "neo4j+turso",
     cypherQuery: graphAgg.cypherQuery,
     sqlQuery: sqlAgg.sqlQuery,
-    books: allBooks,
+    books: sampleBooks,
   };
 }
-
-const ABBREVIATION_EXPANSIONS: Record<string, string> = {
-  cs: "computer science",
-  cse: "computer science engineering",
-  ds: "data structures",
-  dsa: "data structures and algorithms",
-  algo: "algorithms",
-  algos: "algorithms",
-  ml: "machine learning",
-  ai: "artificial intelligence",
-  dl: "deep learning",
-  dbms: "database management systems",
-  os: "operating systems",
-  cn: "computer networks",
-  py: "python programming",
-  cpp: "c++ programming",
-  oop: "object oriented programming",
-  btech: "BTech undergraduate textbook",
-  mtech: "MTech graduate reference",
-  mech: "mechanical engineering",
-  eee: "electrical engineering",
-  ece: "electronics and communication engineering",
-  chem: "chemistry chemical engineering",
-  math: "mathematics",
-  stats: "statistics",
-  quantum: "quantum mechanics information processing",
-  fem: "finite element method",
-};
 
 function enhanceVagueQuery(
   rawQuery: string,
   plan: QueryPlan
 ): { enhancedQuery: string | null; enhancementReason: string | null } {
-  const tokens = rawQuery
-    .toLowerCase()
-    .replace(/[^a-z0-9+\s]/g, " ")
-    .split(/\s+/)
-    .filter(Boolean);
-
-  // Skip identifier queries
   if (/^\d{4,13}x?$/i.test(rawQuery.trim())) {
     return { enhancedQuery: null, enhancementReason: null };
   }
 
+  const ml = analyzeMultilingualQuery(rawQuery);
   const expandedParts: string[] = [];
   const expandedAbbrs: string[] = [];
-  for (const tok of tokens) {
-    if (ABBREVIATION_EXPANSIONS[tok]) {
-      expandedParts.push(ABBREVIATION_EXPANSIONS[tok]);
-      expandedAbbrs.push(`${tok.toUpperCase()} → ${ABBREVIATION_EXPANSIONS[tok]}`);
-    } else {
+  for (const tok of ml.rawTokens) {
+    if (ABBREVIATION_MAP[tok]) {
+      expandedParts.push(ABBREVIATION_MAP[tok]);
+      expandedAbbrs.push(`${tok.toUpperCase()} -> ${ABBREVIATION_MAP[tok]}`);
+    } else if (!isQueryStopword(tok)) {
       expandedParts.push(tok);
     }
   }
@@ -838,6 +805,13 @@ function enhanceVagueQuery(
           : detQuery,
       enhancementReason:
         plan.enhancementReason || `Expanded abbreviations: ${expandedAbbrs.join(", ")}`,
+    };
+  }
+
+  if (ml.enhancedQuery) {
+    return {
+      enhancedQuery: ml.enhancedQuery,
+      enhancementReason: ml.enhancementReason,
     };
   }
 
@@ -863,12 +837,12 @@ export async function runGraphRagChat(params: {
   includeAnswer?: boolean;
 }): Promise<ChatResponse> {
   const t0 = Date.now();
-  // Use ultra-fast deterministic planner on the search hot path when query is direct/clear,
-  // avoiding a ~1s LLM network round-trip on every search.
   const trimmed = params.query.trim();
   const lower = trimmed.toLowerCase();
+  const ml = analyzeMultilingualQuery(trimmed);
+
   const isComplexCount =
-    /how many|count|total books|publications of|books of author|books by/.test(lower);
+    /how many|count|total books|publications of|books of author|books by|published by|books from publisher|kitni|kitne|kitna/.test(lower);
   const isLongNaturalQuestion = trimmed.split(/\s+/).length >= 6;
 
   let plan: QueryPlan;
@@ -877,15 +851,8 @@ export async function runGraphRagChat(params: {
   } else {
     const isIdentifier = /^\s*(\d{4,13}x?|\d{2,3}\.\d+.*)\s*$/i.test(trimmed);
     const preferTextbooks = /btech|b\.tech|undergraduate|student|course|textbook|beginner/.test(lower);
-    const tokens = lower
-      .replace(/[^a-z0-9+\s]/g, " ")
-      .split(/\s+/)
-      .filter((t) => t.length >= 2 && !QUERY_STOPWORDS.has(t));
-    const expanded = tokens.flatMap((t) =>
-      ABBREVIATION_EXPANSIONS[t] ? ABBREVIATION_EXPANSIONS[t].split(/\s+/) : [t]
-    );
     const classPrefixes: string[] = [];
-    if (expanded.some((t) => ["computer", "algorithm", "algorithms", "data", "programming", "python"].includes(t))) {
+    if (ml.bm25Terms.some((t) => ["computer", "algorithm", "algorithms", "data", "programming", "python"].includes(t))) {
       classPrefixes.push("004", "005", "681", "519");
     }
     plan = {
@@ -893,15 +860,24 @@ export async function runGraphRagChat(params: {
       author: null,
       publisher: null,
       didYouMean: null,
-      enhancedQuery: null,
-      enhancementReason: null,
-      topicKeywords: expanded.length > 0 ? expanded : tokens,
-      subjectPhrases: expanded.length > 0 ? [expanded.join(" ")] : [],
+      enhancedQuery: ml.enhancedQuery,
+      enhancementReason: ml.enhancementReason,
+      topicKeywords: ml.bm25Terms.length > 0 ? ml.bm25Terms : ml.coreTokens,
+      subjectPhrases: ml.conceptHints,
       classPrefixes,
       preferTextbooks,
-      semanticQuery: expanded.length > 0 ? expanded.join(" ") : trimmed,
-      bm25Terms: expanded.length > 0 ? expanded : trimmed.split(/\s+/),
+      semanticQuery: ml.semanticQuery,
+      bm25Terms: ml.bm25Terms.length > 0 ? ml.bm25Terms : ml.coreTokens,
     };
+  }
+
+  // Always preserve multilingual BM25 / concept terms even when Gemini planner handled a long question
+  if (ml.hasDevanagari || ml.hasHinglish) {
+    plan.bm25Terms = Array.from(new Set([...(plan.bm25Terms || []), ...ml.bm25Terms]));
+    plan.topicKeywords = Array.from(new Set([...(plan.topicKeywords || []), ...ml.bm25Terms]));
+    if (ml.conceptHints.length > 0) {
+      plan.subjectPhrases = Array.from(new Set([...(plan.subjectPhrases || []), ...ml.conceptHints]));
+    }
   }
 
   const didYouMean = await resolveDidYouMean(params.query, plan.didYouMean);
@@ -933,9 +909,17 @@ export async function runGraphRagChat(params: {
   let facets: ResultFacets = computeFacets([]);
   let searchMeta: SearchResponseMetadata | null = null;
 
-  if (plan.intent === "count_aggregate" && plan.author) {
+  if (plan.intent === "count_aggregate" && (plan.author || plan.publisher)) {
     aggregation = await runExactAggregation(plan.author, plan.publisher);
-    facets = computeFacets(aggregation.books);
+    const sampleFacets = computeFacets(aggregation.books);
+    facets = {
+      ...sampleFacets,
+      totalResults: aggregation.totalBooks,
+      publishers:
+        aggregation.publisherBreakdown.length > 0
+          ? aggregation.publisherBreakdown.map((p) => ({ value: p.publisher, count: p.count }))
+          : sampleFacets.publishers,
+    };
     const enrichedAggBooks = await enrichAndCacheBookCovers(aggregation.books.slice(0, 20), 12);
     books = enrichedAggBooks.map((b) => {
       const titleMatchPercent = computeTitleMatchPercent(
@@ -957,11 +941,14 @@ export async function runGraphRagChat(params: {
           finalScore: 1,
           similarityPercent: 100,
           titleMatchPercent,
-          matchedFields: ["Authors (Exact)", ...(plan.publisher ? ["Publisher (Exact)"] : [])],
+          matchedFields: [
+            ...(plan.author ? ["Authors (Exact)"] : []),
+            ...(plan.publisher ? ["Publisher (Exact)"] : []),
+          ],
           parametersSummary: "Exact Graph Cypher + Turso SQL Author/Publisher Aggregation",
         },
         matchReasons: [
-          `Author: ${plan.author}`,
+          ...(plan.author ? [`Author: ${plan.author}`] : []),
           ...(plan.publisher ? [`Publisher: ${plan.publisher}`] : []),
         ],
       };
@@ -969,7 +956,8 @@ export async function runGraphRagChat(params: {
     books = applySort(books, params.filters?.sortBy);
   } else {
     const runtimeCfg = await getRuntimeSystemConfig();
-    const retrievalQuery = didYouMean || enhancedQuery || params.query;
+    const retrievalQuery =
+      didYouMean || (ml.hasDevanagari ? params.query : enhancedQuery || params.query);
     const pyRes = await tryPythonSearchEngine({
       query: retrievalQuery,
       originalQuery: params.query,

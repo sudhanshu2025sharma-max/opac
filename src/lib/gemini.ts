@@ -1,3 +1,4 @@
+import { analyzeMultilingualQuery } from "./multilingual";
 import type { AggregationResult, QueryPlan, ScoredBook } from "./types";
 
 function getGeminiConfig() {
@@ -78,7 +79,7 @@ Given a user's query, return ONLY valid JSON matching this schema:
 }
 
 Rules:
-- Use "count_aggregate" when the user asks "how many books", "count", "how many publications", "list all books by <author>", or asks about books by an author at a specific publisher. Extract clean "author" and optional "publisher".
+- Use "count_aggregate" when the user asks "how many books", "count", "how many publications", "list all books by <author>", "books published by <publisher>", or asks about books by an author and/or publisher. Extract clean "author" (or null if only asking about publisher) and "publisher" (or null if only asking about author).
 - Use "access_point" when the query is primarily an ISBN, barcode, biblionumber, or exact call number.
 - Use "semantic_rag" for topical requests, recommendations, and course/student queries (e.g. "I want books on python", "computer science for BTech student").
 - Set "didYouMean" ONLY if the user query contains a spelling typo (e.g. "pyhton" -> "python", "compter scince" -> "computer science", "kip thron" -> "Kip Thorne"). If spelled cleanly, set "didYouMean": null.
@@ -153,8 +154,9 @@ Rules:
 
 function fallbackPlanQuery(userQuery: string): QueryPlan {
   const lower = userQuery.toLowerCase();
+  const ml = analyzeMultilingualQuery(userQuery);
   const isCount =
-    /how many|count|total books|publications of|books of author|books by/.test(lower);
+    /how many|count|total books|publications of|books of author|books by|published by|books from publisher|kitni|kitne|kitna/.test(lower);
   const isIdentifier = /^\s*(\d{4,13}x?|\d{2,3}\.\d+.*)\s*$/i.test(userQuery);
   const preferTextbooks = /btech|b\.tech|undergraduate|student|course|textbook|beginner/.test(lower);
 
@@ -162,18 +164,25 @@ function fallbackPlanQuery(userQuery: string): QueryPlan {
   let publisher: string | null = null;
 
   const cleaned = userQuery.replace(/[?!.]+$/g, "").trim();
-  const authorInPubMatch = cleaned.match(
-    /(?:publications?\s+of|books?\s+(?:of\s+author|by(?:\s+author)?|of))\s+(.+?)\s+(?:in|by|from|published\s+by)\s+([A-Za-z0-9\s.&-]+)$/i
+  const pubOnlyMatch = cleaned.match(
+    /(?:published\s+by|publisher(?:\s+name)?|books\s+from|publications\s+from)\s+([A-Za-z0-9][A-Za-z0-9.\s&-]{1,60})$/i
   );
-  if (authorInPubMatch) {
-    author = authorInPubMatch[1].trim();
-    publisher = authorInPubMatch[2].trim();
+  if (pubOnlyMatch) {
+    publisher = pubOnlyMatch[1].trim();
   } else {
-    const authorOnlyMatch = cleaned.match(
-      /(?:publications?\s+of|books?\s+(?:of\s+author|by(?:\s+author)?|of)|author)\s+([A-Za-z][A-Za-z.\s-]{1,60})$/i
+    const authorInPubMatch = cleaned.match(
+      /(?:publications?\s+of|books?\s+(?:their\s+)?(?:of\s+author|(?:authored|written)\s+by|by(?:\s+author)?|of))\s+(.+?)\s+(?:in|by|from|published\s+by)\s+([A-Za-z0-9\s.&-]+)$/i
     );
-    if (authorOnlyMatch) {
-      author = authorOnlyMatch[1].trim();
+    if (authorInPubMatch) {
+      author = authorInPubMatch[1].trim();
+      publisher = authorInPubMatch[2].trim();
+    } else {
+      const authorOnlyMatch = cleaned.match(
+        /(?:publications?\s+of|books?\s+(?:their\s+)?(?:of\s+author|(?:authored|written)\s+by|by(?:\s+author)?|of)|(?:authored|written)\s+by|author)\s+([A-Za-z][A-Za-z.\s-]{1,60})$/i
+      );
+      if (authorOnlyMatch) {
+        author = authorOnlyMatch[1].trim();
+      }
     }
   }
 
@@ -182,14 +191,17 @@ function fallbackPlanQuery(userQuery: string): QueryPlan {
     author,
     publisher,
     didYouMean: null,
-    enhancedQuery: null,
-    enhancementReason: null,
-    topicKeywords: userQuery.split(/\s+/).filter((w) => w.length > 2),
-    subjectPhrases: [],
-    classPrefixes: lower.includes("computer") ? ["004", "005", "681", "519"] : [],
+    enhancedQuery: ml.enhancedQuery,
+    enhancementReason: ml.enhancementReason,
+    topicKeywords: ml.bm25Terms.length > 0 ? ml.bm25Terms : ml.coreTokens,
+    subjectPhrases: ml.conceptHints,
+    classPrefixes:
+      ml.semanticQuery.includes("computer") || ml.semanticQuery.includes("python")
+        ? ["004", "005", "681", "519"]
+        : [],
     preferTextbooks,
-    semanticQuery: userQuery,
-    bm25Terms: userQuery.split(/\s+/).filter((w) => w.length > 1),
+    semanticQuery: ml.semanticQuery,
+    bm25Terms: ml.bm25Terms.length > 0 ? ml.bm25Terms : ml.coreTokens,
   };
 }
 
@@ -211,12 +223,12 @@ export async function synthesizeLibraryAnswer(params: {
         `${i + 1}. "${b.title}"${b.subtitle ? ` (${b.subtitle})` : ""} | Author(s): ${b.all_authors || "N/A"} | Publisher: ${b.publishercode || "N/A"} (${b.publicationyear || "N/A"}) | Call#: ${b.call_numbers || "N/A"} | Branch: ${b.home_branches || "N/A"} | Available: ${b.available_holdings_count}/${b.holdings_count}`
     );
     contextBlock = `EXACT CATALOG & GRAPH AGGREGATION RESULT:
-- Author filter: ${agg.authorQuery} (Matched authors: ${agg.matchedAuthors.join("; ") || "None"})
-- Publisher filter: ${agg.publisherQuery ?? "Any"} (Matched publishers: ${agg.matchedPublishers.join("; ") || "None"})
+- Author filter: ${agg.authorQuery ?? "Any"} (Matched authors: ${agg.matchedAuthors.slice(0, 10).join("; ") || "Any"})
+- Publisher filter: ${agg.publisherQuery ?? "Any"} (Matched publishers: ${agg.matchedPublishers.slice(0, 15).join("; ") || "None"})
 - Total distinct matching books: ${agg.totalBooks}
 - Total physical copies: ${agg.totalCopies} (Currently available: ${agg.availableCopies})
 - Breakdown by publisher: ${agg.publisherBreakdown.map((p) => `${p.publisher}: ${p.count}`).join(", ") || "None"}
-- Matching titles:\n${bookLines.join("\n") || "No matching records found in the indexed catalog."}`;
+- Sample matching titles (top ${bookLines.length}):\n${bookLines.join("\n") || "No matching records found in the indexed catalog."}`;
   } else {
     const topBooks = params.books.slice(0, 10).map((b, i) => {
       return `${i + 1}. [biblio:${b.biblionumber}] "${b.title}"${b.subtitle ? `: ${b.subtitle}` : ""}
@@ -232,12 +244,22 @@ export async function synthesizeLibraryAnswer(params: {
   }
 
   const prompt = `You are an intelligent University Library GraphRAG Assistant.
-Answer the user's question concisely and helpfully using ONLY the verified catalog data below.
+Answer the user's question concisely, clearly, and visually using ONLY the verified catalog data below.
 Rules:
 1. Never invent books, counts, authors, ISBNs, or call numbers not present in the context.
 2. Never use em dashes in your response; use colons or commas instead.
-3. For counting/bibliometric queries, state the exact count first, then list the breakdown and matching books with their publisher, year, call number, and availability.
-4. For book recommendation / discovery queries, highlight the best 4-6 books with why each fits the user's need (e.g., BTech foundational textbook vs. reference), and always include Author, Call Number, Branch, and Availability (e.g., "1/2 available at IITD").
+3. Structure the response cleanly with short markdown headings:
+   - Start with a crisp 1-2 sentence overview (under ### Overview).
+   - For counting/bibliometric queries, add ### Breakdown by Publisher with concise "- Publisher: count" lines, followed by ### Sample Matching Volumes.
+   - For book discovery / reading recommendations (or Hindi/Hinglish queries, respond naturally in friendly clear English or bilingual match note), add ### Recommended Volumes with 4-6 numbered items formatted strictly like this:
+1. **Exact Book Title**
+   - Author: Author Name
+   - Publisher: Publisher (Year)
+   - Call Number: Call#
+   - Branch: Branch Name
+   - Availability: X/Y copies available
+   - Why it fits: Brief 1-sentence reason tailored to the query (e.g. foundational textbook vs advanced reference).
+4. Keep formatting clean without horizontal rule lines (no "---") or raw pipe concatenation.
 5. If no matching records are found in the currently indexed subset, state that clearly.
 
 User Query: "${params.userQuery}"

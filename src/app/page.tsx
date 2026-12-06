@@ -7,17 +7,20 @@ import {
   ArrowUp,
   BarChart3,
   Bookmark,
+  Check,
   ChevronDown,
   ChevronUp,
   Clock,
-  FileText,
+  Copy,
   Home,
   Search,
   SlidersHorizontal,
+  Sparkles,
   Trash2,
   Wand2,
   X,
 } from "lucide-react";
+import { AuroraBackdrop } from "@/components/AuroraBackdrop";
 import { BookCard } from "@/components/BookCard";
 import { BookDetailModal } from "@/components/BookDetailModal";
 import { BookFlipShowcase } from "@/components/BookFlipShowcase";
@@ -106,6 +109,8 @@ export default function HomePage() {
   const [summaryText, setSummaryText] = useState<string | null>(null);
   const [summaryLoading, setSummaryLoading] = useState(false);
   const [summaryExpanded, setSummaryExpanded] = useState(true);
+  const [copiedSummary, setCopiedSummary] = useState(false);
+  const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
 
   // Overall search relevancy rating state (for the whole search result set)
   const [overallRating, setOverallRating] = useState(0);
@@ -484,32 +489,25 @@ export default function HomePage() {
   ];
 
   return (
-    <div className="relative min-h-screen pb-24 text-slate-950">
-      {/* Lightweight Zero-Lag Ambient Light Background */}
-      <div
-        className="pointer-events-none fixed inset-0 -z-10"
-        style={{
-          backgroundColor: "#f8fafc",
-          backgroundImage:
-            "radial-gradient(circle at 15% 12%, rgba(186, 230, 253, 0.45), transparent 42%), radial-gradient(circle at 85% 18%, rgba(204, 251, 241, 0.45), transparent 44%), radial-gradient(circle at 50% 88%, rgba(226, 232, 240, 0.55), transparent 48%)",
-        }}
-      />
+    <div className="relative min-h-screen overflow-x-hidden pb-28 text-slate-950">
+      {/* React Bits Soft Aurora with Gaussian blur & daylight diffusion veil */}
+      <AuroraBackdrop />
 
-      {/* High-Contrast Frosted Header */}
-      <header className="sticky top-0 z-30 border-b border-slate-200 bg-white/92 backdrop-blur-md">
-        <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 px-4 py-3 sm:px-6">
+      {/* High-Contrast Frosted Glass Header */}
+      <header className="sticky top-0 z-30 border-b border-white/75 bg-white/76 backdrop-blur-xl">
+        <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-2.5 px-3 py-2.5 sm:gap-3 sm:px-6 sm:py-3">
           <button
             type="button"
             onClick={goHome}
-            className="flex items-center gap-2.5 text-left transition hover:opacity-85"
+            className="flex min-w-0 items-center gap-2 text-left transition hover:opacity-85 sm:gap-2.5"
           >
-            <LibraryLogo size={36} />
-            <div>
-              <span className="font-serif text-lg font-bold tracking-tight text-slate-950">
+            <LibraryLogo size={34} />
+            <div className="min-w-0">
+              <span className="font-serif text-base font-bold tracking-tight text-slate-950 sm:text-lg">
                 ScholarSearch
               </span>
               <span className="hidden text-xs font-medium text-slate-600 sm:block">
-                University Library Catalog
+                Library Catalog
               </span>
             </div>
           </button>
@@ -521,7 +519,7 @@ export default function HomePage() {
                 e.preventDefault();
                 executeSearch();
               }}
-              className="order-3 flex w-full gap-1.5 lg:order-2 lg:max-w-2xl lg:flex-1"
+              className="order-3 flex w-full min-w-0 gap-1.5 lg:order-2 lg:max-w-2xl lg:flex-1"
             >
               <select
                 value={filters.field ?? "all"}
@@ -531,7 +529,8 @@ export default function HomePage() {
                     field: e.target.value as AccessPointField,
                   })
                 }
-                className="hidden rounded-xl border border-slate-300 bg-slate-50 px-2.5 py-2 text-xs font-semibold text-slate-800 focus:border-[#0f2942] focus:outline-none sm:block"
+                aria-label="Search field"
+                className="hidden rounded-xl border border-white/80 bg-white/75 px-2.5 py-2 text-xs font-semibold text-slate-800 backdrop-blur-md focus:border-[#0f2942] focus:outline-none sm:block"
               >
                 {ACCESS_FIELDS.map((af) => (
                   <option key={af.value} value={af.value}>
@@ -539,32 +538,32 @@ export default function HomePage() {
                   </option>
                 ))}
               </select>
-              <div className="relative flex flex-1 items-center">
+              <div className="relative flex min-w-0 flex-1 items-center">
                 <input
                   type="text"
                   value={query}
                   onChange={(e) => setQuery(e.target.value)}
-                  placeholder="Search by title, author, subject, ISBN, call number, or topic..."
-                  className="w-full rounded-xl border border-slate-300 bg-white py-2 pr-24 pl-3.5 text-sm text-slate-950 placeholder:text-slate-500 focus:border-[#0f2942] focus:ring-2 focus:ring-[#0f2942]/15 focus:outline-none"
+                  placeholder="Search titles, authors, topics..."
+                  className="w-full min-w-0 rounded-xl border border-white/80 bg-white/80 py-2 pr-10 pl-3 text-sm text-slate-950 backdrop-blur-md placeholder:text-slate-500 focus:border-[#0f2942] focus:ring-2 focus:ring-[#0f2942]/15 focus:outline-none sm:pr-24 sm:pl-3.5"
                 />
                 <button
                   type="button"
                   onClick={handleEnhanceInSearchBar}
                   disabled={enhancing || loading || !query.trim()}
                   title="Refine vague or abbreviated query"
-                  className="absolute right-1.5 inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-slate-100 px-2.5 py-1 text-xs font-semibold text-slate-800 transition hover:bg-slate-200 disabled:opacity-40"
+                  className="absolute right-1.5 inline-flex items-center gap-1 rounded-lg border border-slate-200/90 bg-white/90 px-2 py-1 text-xs font-semibold text-slate-800 shadow-2xs transition hover:bg-white disabled:opacity-40 sm:px-2.5"
                 >
-                  <Wand2 className={`h-3 w-3 text-[#0f2942] ${enhancing ? "animate-spin" : ""}`} />
-                  Enhance
+                  <Wand2 className={`h-3.5 w-3.5 text-[#0f2942] sm:h-3 sm:w-3 ${enhancing ? "animate-spin" : ""}`} />
+                  <span className="hidden sm:inline">Enhance</span>
                 </button>
               </div>
               <button
                 type="submit"
                 disabled={loading || !query.trim()}
-                className="inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-[#0f2942] px-4 py-2 text-sm font-semibold text-white shadow-xs transition hover:bg-[#173b5e] active:scale-[0.98] disabled:opacity-50"
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-[#0f2942] px-3 py-2 text-sm font-semibold text-white shadow-xs transition hover:bg-[#173b5e] active:scale-[0.98] disabled:opacity-50 sm:px-4"
               >
                 <Search className="h-4 w-4" />
-                Search
+                <span className="hidden sm:inline">Search</span>
               </button>
             </form>
           )}
@@ -574,7 +573,7 @@ export default function HomePage() {
               href="/admin"
               tabIndex={-1}
               aria-hidden="true"
-              className="rounded-lg p-1.5 text-slate-500 opacity-25 transition hover:bg-slate-100 hover:opacity-70 focus:outline-none"
+              className="rounded-lg p-1.5 text-slate-500 opacity-25 transition hover:bg-white/60 hover:opacity-70 focus:outline-none"
             >
               <SlidersHorizontal className="h-3.5 w-3.5" />
             </Link>
@@ -584,21 +583,21 @@ export default function HomePage() {
 
       {/* Home Screen */}
       {!hasSearched && (
-        <main className="mx-auto max-w-6xl px-4 pt-10 pb-10 sm:px-6 sm:pt-14">
+        <main className="relative z-10 mx-auto max-w-6xl px-3 pt-7 pb-14 sm:px-6 sm:pt-14 sm:pb-16">
           <div className="mx-auto max-w-3xl text-center">
             <div className="mb-3 flex justify-center">
-              <LibraryLogo size={48} />
+              <LibraryLogo size={46} />
             </div>
-            <h1 className="font-serif text-3xl font-bold tracking-tight text-slate-950 sm:text-4xl">
-              University Library Catalog
+            <h1 className="font-serif text-2xl font-bold tracking-tight text-slate-950 sm:text-4xl">
+              Library Catalog
             </h1>
-            <p className="mx-auto mt-2.5 max-w-2xl text-sm font-normal leading-relaxed text-slate-700 sm:text-[15px]">
+            <p className="mx-auto mt-2 max-w-2xl px-1 text-[13.5px] font-normal leading-relaxed text-slate-700 sm:mt-2.5 sm:text-[15px]">
               Search cataloged volumes by title, author, subject, ISBN, call number, or summary.
             </p>
           </div>
 
-          {/* Crisp High-Contrast Glass Search Bar */}
-          <div className="mx-auto mt-7 max-w-4xl">
+          {/* Crisp Frosted Glass Search Bar (Stacked cleanly on Mobile) */}
+          <div className="mx-auto mt-5 max-w-4xl sm:mt-7">
             <form
               onSubmit={(e) => {
                 e.preventDefault();
@@ -611,7 +610,8 @@ export default function HomePage() {
                 onChange={(e) =>
                   setFilters((f) => ({ ...f, field: e.target.value as AccessPointField }))
                 }
-                className="rounded-xl border border-slate-300 bg-slate-50 px-3 py-2.5 text-sm font-semibold text-slate-800 focus:border-[#0f2942] focus:outline-none sm:w-40"
+                aria-label="Search field"
+                className="w-full rounded-xl border border-white/80 bg-white/75 px-3 py-2.5 text-xs font-semibold text-slate-800 backdrop-blur-md focus:border-[#0f2942] focus:outline-none sm:w-40 sm:text-sm"
               >
                 {ACCESS_FIELDS.map((af) => (
                   <option key={af.value} value={af.value}>
@@ -619,48 +619,59 @@ export default function HomePage() {
                   </option>
                 ))}
               </select>
-              <div className="relative flex flex-1 items-center rounded-xl border border-slate-200 bg-white px-2">
+              <div className="relative flex min-w-0 flex-1 items-center rounded-xl border border-slate-200/80 bg-white/85 px-2.5 backdrop-blur-md">
                 <input
                   type="text"
                   value={query}
                   onChange={(e) => setQuery(e.target.value)}
-                  placeholder='Enter title, author, subject, ISBN, or topic (e.g., "books on python", "cs btech")'
-                  className="w-full bg-transparent py-2.5 pr-32 pl-2 text-sm text-slate-950 placeholder:text-slate-500 focus:outline-none"
+                  placeholder='Title, author, ISBN, or topic (e.g. "books on python")'
+                  className="w-full min-w-0 bg-transparent py-2.5 pr-1 pl-0.5 text-sm text-slate-950 placeholder:text-slate-500 focus:outline-none sm:pr-32 sm:pl-1.5"
                 />
                 <button
                   type="button"
                   onClick={handleEnhanceInSearchBar}
                   disabled={enhancing || !query.trim()}
                   title="Expand abbreviations and clarify vague queries"
-                  className="absolute right-1.5 inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-slate-100 px-2.5 py-1.5 text-xs font-semibold text-slate-800 transition hover:bg-slate-200 active:scale-[0.98] disabled:opacity-40"
+                  className="absolute right-1.5 hidden items-center gap-1.5 rounded-lg border border-slate-200/90 bg-white/95 px-2.5 py-1.5 text-xs font-semibold text-slate-800 shadow-2xs transition hover:bg-white active:scale-[0.98] disabled:opacity-40 sm:inline-flex"
                 >
                   <Wand2 className={`h-3.5 w-3.5 text-[#0f2942] ${enhancing ? "animate-spin" : ""}`} />
                   Enhance Query
                 </button>
               </div>
-              <button
-                type="submit"
-                disabled={!query.trim()}
-                className="inline-flex items-center justify-center gap-2 rounded-xl bg-[#0f2942] px-6 py-2.5 text-sm font-semibold text-white shadow-sm transition hover:bg-[#173b5e] active:scale-[0.98] disabled:opacity-50"
-              >
-                <Search className="h-4 w-4" />
-                Search
-              </button>
+              <div className="grid grid-cols-2 gap-2 sm:flex">
+                <button
+                  type="button"
+                  onClick={handleEnhanceInSearchBar}
+                  disabled={enhancing || !query.trim()}
+                  className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-white/80 bg-white/80 px-3 py-2.5 text-xs font-semibold text-slate-800 transition hover:bg-white active:scale-[0.98] disabled:opacity-40 sm:hidden"
+                >
+                  <Wand2 className={`h-3.5 w-3.5 text-[#0f2942] ${enhancing ? "animate-spin" : ""}`} />
+                  Enhance
+                </button>
+                <button
+                  type="submit"
+                  disabled={!query.trim()}
+                  className="inline-flex items-center justify-center gap-2 rounded-xl bg-[#0f2942] px-5 py-2.5 text-sm font-semibold text-white shadow-sm transition hover:bg-[#173b5e] active:scale-[0.98] disabled:opacity-50 sm:px-6"
+                >
+                  <Search className="h-4 w-4" />
+                  Search
+                </button>
+              </div>
             </form>
           </div>
 
           {/* Sample Queries */}
           <div className="mx-auto mt-5 max-w-4xl">
-            <p className="mb-2 text-center text-xs font-semibold tracking-wide text-slate-600 uppercase">
+            <p className="mb-2 text-center text-[11px] font-semibold tracking-wide text-slate-600 uppercase sm:text-xs">
               Sample Queries
             </p>
-            <div className="flex flex-wrap items-center justify-center gap-2">
+            <div className="flex flex-wrap items-center justify-center gap-1.5 sm:gap-2">
               {EXAMPLE_QUERIES.map((ex) => (
                 <button
                   key={ex}
                   type="button"
                   onClick={() => executeSearch(ex)}
-                  className="glass-card rounded-lg px-3 py-1.5 text-xs font-medium text-slate-800 transition hover:border-slate-400 hover:bg-white hover:text-[#0f2942]"
+                  className="glass-card max-w-full rounded-xl px-2.5 py-1.5 text-center text-[11px] leading-snug font-medium text-slate-800 whitespace-normal transition hover:border-white hover:bg-white/90 hover:text-[#0f2942] sm:px-3 sm:text-xs"
                 >
                   {ex}
                 </button>
@@ -679,27 +690,29 @@ export default function HomePage() {
 
           {/* Animated React Bits CountUp Catalog Scope Indicator */}
           {catalogCounts && catalogCounts.totalBooks > 0 && (
-            <div className="mt-6 flex flex-wrap items-center justify-center gap-x-6 gap-y-2 text-xs font-medium text-slate-600">
-              <span>
-                <strong className="font-serif text-sm font-bold text-slate-950">
-                  <CountUp to={catalogCounts.totalBooks} duration={1.1} />
-                </strong>{" "}
-                Cataloged Volumes
-              </span>
-              <span className="text-slate-300">|</span>
-              <span>
-                <strong className="font-serif text-sm font-bold text-slate-950">
-                  <CountUp to={catalogCounts.graphNodes} duration={1.3} />
-                </strong>{" "}
-                Knowledge Graph Nodes
-              </span>
-              <span className="text-slate-300">|</span>
-              <span>
-                <strong className="font-serif text-sm font-bold text-slate-950">
-                  <CountUp to={catalogCounts.termVectors} duration={1.4} />
-                </strong>{" "}
-                Semantic Term Vectors
-              </span>
+            <div className="mt-5 flex justify-center sm:mt-6">
+              <div className="glass-card inline-flex flex-wrap items-center justify-center gap-x-4 gap-y-1.5 rounded-2xl px-4 py-2 text-[11px] font-medium text-slate-700 sm:gap-x-6 sm:px-5 sm:py-2.5 sm:text-xs">
+                <span>
+                  <strong className="font-serif text-sm font-bold text-slate-950">
+                    <CountUp to={catalogCounts.totalBooks} duration={1.1} />
+                  </strong>{" "}
+                  Cataloged Volumes
+                </span>
+                <span className="hidden text-slate-300 sm:inline">|</span>
+                <span>
+                  <strong className="font-serif text-sm font-bold text-slate-950">
+                    <CountUp to={catalogCounts.graphNodes} duration={1.3} />
+                  </strong>{" "}
+                  Graph Nodes
+                </span>
+                <span className="hidden text-slate-300 sm:inline">|</span>
+                <span>
+                  <strong className="font-serif text-sm font-bold text-slate-950">
+                    <CountUp to={catalogCounts.termVectors} duration={1.4} />
+                  </strong>{" "}
+                  Term Vectors
+                </span>
+              </div>
             </div>
           )}
         </main>
@@ -707,16 +720,66 @@ export default function HomePage() {
 
       {/* Scopus-Style 2-Column Glass Results View */}
       {hasSearched && (
-        <main className="mx-auto max-w-7xl px-4 py-6 sm:px-6">
+        <main className="relative z-10 mx-auto max-w-7xl px-3 py-4 sm:px-6 sm:py-6">
           {error && (
-            <div className="mb-4 rounded-xl border border-rose-300 bg-rose-50 p-4 text-sm font-medium text-rose-900">
+            <div className="mb-4 rounded-xl border border-rose-300 bg-rose-50/90 p-3.5 text-sm font-medium text-rose-900 backdrop-blur-md sm:p-4">
               {error}
             </div>
           )}
 
-          <div className="grid grid-cols-1 gap-6 lg:grid-cols-[285px_1fr]">
-            {/* Left Refine Sidebar */}
-            <div className="lg:sticky lg:top-20 lg:self-start">
+          {/* Mobile Refine Filters Bar (keeps results immediately visible above fold on phones) */}
+          <div className="mb-3 lg:hidden">
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setMobileFiltersOpen((o) => !o)}
+                className="glass-card inline-flex flex-1 items-center justify-between rounded-xl px-3.5 py-2.5 text-xs font-semibold text-slate-900"
+              >
+                <span className="inline-flex items-center gap-2">
+                  <SlidersHorizontal className="h-3.5 w-3.5 text-[#0f2942]" />
+                  <span>{mobileFiltersOpen ? "Hide Filters" : "Refine & Filter Results"}</span>
+                </span>
+                <span className="flex items-center gap-1.5">
+                  {activeFilterChips.length > 0 && (
+                    <span className="rounded-full bg-[#0f2942] px-2 py-0.5 text-[10px] font-bold text-white">
+                      {activeFilterChips.length}
+                    </span>
+                  )}
+                  {mobileFiltersOpen ? (
+                    <ChevronUp className="h-4 w-4 text-slate-600" />
+                  ) : (
+                    <ChevronDown className="h-4 w-4 text-slate-600" />
+                  )}
+                </span>
+              </button>
+            </div>
+            <AnimatePresence initial={false}>
+              {mobileFiltersOpen && (
+                <motion.div
+                  initial={{ height: 0, opacity: 0 }}
+                  animate={{ height: "auto", opacity: 1 }}
+                  exit={{ height: 0, opacity: 0 }}
+                  transition={{ duration: 0.2 }}
+                  className="mt-2 overflow-hidden"
+                >
+                  {result ? (
+                    <ScopusSidebar
+                      facets={result.facets}
+                      filters={filters}
+                      onChangeFilters={handleFilterChange}
+                      onReset={handleResetFilters}
+                    />
+                  ) : (
+                    <SidebarSkeleton />
+                  )}
+                </motion.div>
+              )}
+            </AnimatePresence>
+          </div>
+
+          <div className="grid grid-cols-1 gap-5 lg:grid-cols-[285px_1fr] lg:gap-6">
+            {/* Desktop Left Sticky Refine Sidebar */}
+            <div className="hidden lg:sticky lg:top-20 lg:block lg:self-start">
               {loading && !result ? (
                 <SidebarSkeleton />
               ) : result ? (
@@ -762,20 +825,20 @@ export default function HomePage() {
                         <span>Catalog Count Summary</span>
                       </div>
                       <span className="rounded-lg border border-sky-300 bg-white px-3 py-1 text-xs font-bold text-[#0f2942]">
-                        {result.aggregation.totalBooks} books |{" "}
-                        {result.aggregation.availableCopies}/{result.aggregation.totalCopies} copies
-                        available
+                        {result.aggregation.totalBooks.toLocaleString()} books |{" "}
+                        {result.aggregation.availableCopies.toLocaleString()}/
+                        {result.aggregation.totalCopies.toLocaleString()} copies available
                       </span>
                     </div>
 
                     {result.aggregation.publisherBreakdown.length > 0 && (
                       <div className="mt-2.5 flex flex-wrap gap-1.5">
-                        {result.aggregation.publisherBreakdown.map((pb) => (
+                        {result.aggregation.publisherBreakdown.slice(0, 12).map((pb) => (
                           <span
                             key={pb.publisher}
                             className="rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-semibold text-slate-800"
                           >
-                            {pb.publisher}: <strong>{pb.count}</strong>
+                            {pb.publisher}: <strong>{pb.count.toLocaleString()}</strong>
                           </span>
                         ))}
                       </div>
@@ -784,19 +847,25 @@ export default function HomePage() {
                 </FadeContent>
               )}
 
-              {/* On-Demand Reading Summary Bar */}
+              {/* Beautified On-Demand AI Reading Summary Bar */}
               {result && !loading && !summaryText && (
-                <div className="glass-card flex flex-wrap items-center justify-between gap-3 rounded-2xl px-4 py-3">
-                  <div className="flex items-center gap-2.5 text-xs font-medium text-slate-800">
-                    <FileText className="h-4 w-4 text-[#0f2942]" />
-                    <span>
-                      Need an overview or reading recommendations from these{" "}
-                      <strong>{result.books.length}</strong> results?
-                    </span>
+                <div className="glass-panel flex flex-col gap-3 rounded-2xl border-sky-200/80 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between">
+                  <div className="flex items-start gap-3 sm:items-center">
+                    <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-[#0f2942] to-[#0d9488] text-white shadow-xs">
+                      <Sparkles className="h-4 w-4" />
+                    </div>
+                    <div>
+                      <p className="text-xs font-bold text-slate-950 sm:text-[13px]">
+                        AI Reading Guide & Shelf Comparison
+                      </p>
+                      <p className="text-[11px] font-medium text-slate-600 sm:text-xs">
+                        Compare the top <strong>{result.books.length}</strong> catalog matches with copy availability and fit notes.
+                      </p>
+                    </div>
                   </div>
                   {summaryLoading ? (
                     <LatticeLoader
-                      label="Preparing summary"
+                      label="Synthesizing summary"
                       grid={3}
                       pattern="ripple"
                       color="#0f2942"
@@ -808,9 +877,9 @@ export default function HomePage() {
                       type="button"
                       disabled={result.books.length === 0}
                       onClick={generateReadingSummary}
-                      className="inline-flex items-center gap-1.5 rounded-xl bg-[#0f2942] px-4 py-2 text-xs font-semibold text-white shadow-xs transition hover:bg-[#173b5e] active:scale-[0.98] disabled:opacity-50"
+                      className="inline-flex w-full shrink-0 items-center justify-center gap-1.5 rounded-xl bg-gradient-to-r from-[#0f2942] to-[#173b5e] px-4 py-2 text-xs font-semibold text-white shadow-sm transition hover:brightness-110 active:scale-[0.98] disabled:opacity-50 sm:w-auto"
                     >
-                      <FileText className="h-3.5 w-3.5" />
+                      <Sparkles className="h-3.5 w-3.5 text-sky-300" />
                       Get Reading Summary
                     </button>
                   )}
@@ -824,25 +893,66 @@ export default function HomePage() {
                     animate={{ opacity: 1, y: 0 }}
                     exit={{ opacity: 0, y: -6 }}
                     transition={{ duration: 0.25 }}
-                    className="glass-panel rounded-2xl"
+                    className="glass-panel overflow-hidden rounded-2xl"
                   >
-                    <button
-                      type="button"
-                      onClick={() => setSummaryExpanded((s) => !s)}
-                      className="flex w-full items-center justify-between px-4 py-3 text-left"
-                    >
-                      <div className="flex items-center gap-2 text-xs font-bold tracking-wider text-[#0f2942] uppercase">
-                        <FileText className="h-4 w-4" />
-                        <span>Reading Summary & Recommendations</span>
+                    <div className="flex items-center justify-between gap-2 bg-gradient-to-r from-[#0f2942]/[0.06] via-sky-500/[0.06] to-teal-500/[0.06] px-4 py-3">
+                      <button
+                        type="button"
+                        onClick={() => setSummaryExpanded((s) => !s)}
+                        className="flex min-w-0 flex-1 items-center gap-2.5 text-left"
+                      >
+                        <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-gradient-to-br from-[#0f2942] to-[#0d9488] text-white shadow-2xs">
+                          <Sparkles className="h-3.5 w-3.5" />
+                        </span>
+                        <div className="min-w-0">
+                          <span className="block truncate font-serif text-sm font-bold text-slate-950">
+                            AI Reading Guide
+                          </span>
+                          <span className="hidden text-[11px] font-medium text-slate-600 sm:block">
+                            Grounded exclusively in verified Koha catalog & GraphRAG holdings
+                          </span>
+                        </div>
+                      </button>
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            navigator.clipboard?.writeText(summaryText).then(() => {
+                              setCopiedSummary(true);
+                              setTimeout(() => setCopiedSummary(false), 1800);
+                            });
+                          }}
+                          title="Copy summary"
+                          className="inline-flex items-center gap-1 rounded-lg border border-white/80 bg-white/80 px-2 py-1 text-[11px] font-semibold text-slate-700 transition hover:bg-white"
+                        >
+                          {copiedSummary ? (
+                            <>
+                              <Check className="h-3 w-3 text-emerald-700" />
+                              <span className="hidden sm:inline">Copied</span>
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="h-3 w-3" />
+                              <span className="hidden sm:inline">Copy</span>
+                            </>
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setSummaryExpanded((s) => !s)}
+                          aria-label={summaryExpanded ? "Collapse summary" : "Expand summary"}
+                          className="rounded-lg p-1 text-slate-600 transition hover:bg-white/80"
+                        >
+                          {summaryExpanded ? (
+                            <ChevronUp className="h-4 w-4" />
+                          ) : (
+                            <ChevronDown className="h-4 w-4" />
+                          )}
+                        </button>
                       </div>
-                      {summaryExpanded ? (
-                        <ChevronUp className="h-4 w-4 text-slate-600" />
-                      ) : (
-                        <ChevronDown className="h-4 w-4 text-slate-600" />
-                      )}
-                    </button>
+                    </div>
                     {summaryExpanded && (
-                      <div className="border-t border-slate-200 px-4 py-3">
+                      <div className="border-t border-white/70 px-3.5 py-3.5 sm:px-5 sm:py-4">
                         <MarkdownRenderer content={summaryText} />
                       </div>
                     )}
@@ -850,9 +960,9 @@ export default function HomePage() {
                 )}
               </AnimatePresence>
 
-              {/* Results Toolbar with JellyRadio Sort */}
+              {/* Results Toolbar with Mobile-Scrollable JellyRadio Sort */}
               {result && !loading && (
-                <div className="glass-card flex flex-wrap items-center justify-between gap-3 rounded-2xl px-4 py-2.5">
+                <div className="glass-card flex flex-col items-start gap-2.5 rounded-2xl px-3.5 py-2.5 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between sm:px-4">
                   <div className="flex flex-wrap items-center gap-2 text-xs text-slate-700">
                     <span className="font-bold text-slate-950">
                       {result.books.length} results
@@ -867,7 +977,7 @@ export default function HomePage() {
                         key={chip.label}
                         type="button"
                         onClick={chip.clear}
-                        className="inline-flex items-center gap-1 rounded-md border border-sky-300 bg-sky-50 px-2 py-0.5 text-xs font-semibold text-[#0f2942] transition hover:bg-sky-100"
+                        className="inline-flex items-center gap-1 rounded-md border border-sky-300 bg-sky-50/90 px-2 py-0.5 text-xs font-semibold text-[#0f2942] transition hover:bg-sky-100"
                       >
                         {chip.label}
                         <X className="h-3 w-3" />
@@ -875,39 +985,41 @@ export default function HomePage() {
                     ))}
                   </div>
 
-                  <div className="flex flex-wrap items-center gap-2 text-xs">
-                    <span className="font-semibold text-slate-700">Sort:</span>
-                    <JellyRadio
-                      items={SORT_OPTIONS}
-                      value={filters.sortBy ?? "relevance"}
-                      onChange={(val) =>
-                        handleFilterChange({
-                          ...filters,
-                          sortBy: val as SortOption,
-                        })
-                      }
-                      size="sm"
-                      radius={8}
-                      gap={4}
-                      swell={0.1}
-                      barge={3}
-                      chipColor="#e2e8f0"
-                      activeColor="#0f2942"
-                      textColor="#1e293b"
-                      activeTextColor="#ffffff"
-                      ariaLabel="Sort search results"
-                    />
+                  <div className="flex w-full items-center gap-2 text-xs sm:w-auto">
+                    <span className="shrink-0 font-semibold text-slate-700">Sort:</span>
+                    <div className="no-scrollbar min-w-0 flex-1 overflow-x-auto sm:flex-initial">
+                      <JellyRadio
+                        items={SORT_OPTIONS}
+                        value={filters.sortBy ?? "relevance"}
+                        onChange={(val) =>
+                          handleFilterChange({
+                            ...filters,
+                            sortBy: val as SortOption,
+                          })
+                        }
+                        size="sm"
+                        radius={8}
+                        gap={4}
+                        swell={0.08}
+                        barge={2}
+                        chipColor="rgba(226, 232, 240, 0.85)"
+                        activeColor="#0f2942"
+                        textColor="#1e293b"
+                        activeTextColor="#ffffff"
+                        ariaLabel="Sort search results"
+                      />
+                    </div>
                   </div>
                 </div>
               )}
 
               {/* Overall Search Relevancy Rating Bar (Measures how relevant the entire search result set is) */}
               {result && !loading && result.books.length > 0 && (
-                <div className="glass-card rounded-2xl px-4 py-2.5">
-                  <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="glass-card rounded-2xl px-3.5 py-2.5 sm:px-4">
+                  <div className="flex flex-col items-start gap-2 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between sm:gap-3">
                     <div className="text-xs font-semibold text-slate-800">
-                      How relevant were these search results for{" "}
-                      <span className="text-[#0f2942]">&ldquo;{activeQuery}&rdquo;</span>?
+                      How relevant were these results for{" "}
+                      <span className="break-words text-[#0f2942]">&ldquo;{activeQuery}&rdquo;</span>?
                     </div>
                     <div className="flex items-center gap-3">
                       <PeekRating
@@ -1029,7 +1141,7 @@ export default function HomePage() {
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: 16 }}
             transition={{ duration: 0.2 }}
-            className="glass-panel fixed right-4 bottom-22 left-4 z-40 mx-auto max-w-lg rounded-2xl bg-white p-4 shadow-2xl"
+            className="glass-panel fixed right-3 bottom-22 left-3 z-40 mx-auto max-h-[68vh] max-w-lg overflow-y-auto rounded-2xl p-4 shadow-2xl sm:right-4 sm:left-4"
           >
             <div className="mb-3 flex items-center justify-between border-b border-slate-200 pb-2">
               <h3 className="font-serif text-sm font-bold text-slate-950">
