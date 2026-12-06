@@ -1,0 +1,32 @@
+name: Neo4j & Turso Keepalive
+
+on:
+  schedule:
+    # Run every 12 hours to prevent Neo4j AuraDB Free 72-hour auto-pause
+    - cron: "0 */12 * * *"
+  workflow_dispatch:
+
+jobs:
+  keepalive:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ping deployed Vercel keepalive endpoint
+        if: ${{ secrets.APP_URL != '' }}
+        run: |
+          AUTH_HEADER=""
+          if [ -n "${{ secrets.CRON_SECRET }}" ]; then
+            AUTH_HEADER="-H \"Authorization: Bearer ${{ secrets.CRON_SECRET }}\""
+          fi
+          eval curl -fsS $AUTH_HEADER "${{ secrets.APP_URL }}/api/health/keepalive"
+
+      - name: Fallback direct Neo4j AuraDB heartbeat
+        if: ${{ secrets.APP_URL == '' && secrets.NEO4J_URI != '' }}
+        run: |
+          HOST=$(echo "${{ secrets.NEO4J_URI }}" | sed -E 's|^neo4j(\+s)?://||')
+          DB="${{ secrets.NEO4J_DATABASE }}"
+          if [ -z "$DB" ]; then DB="${{ secrets.NEO4J_USERNAME }}"; fi
+          curl -fsS -u "${{ secrets.NEO4J_USERNAME }}:${{ secrets.NEO4J_PASSWORD }}" \
+            -H "Content-Type: application/json" \
+            -H "Accept: application/json" \
+            -d '{"statement":"MERGE (k:SystemKeepalive {id: \"heartbeat\"}) SET k.lastPing = datetime(), k.source = \"github-actions\" RETURN k.lastPing AS ping"}' \
+            "https://${HOST}/db/${DB}/query/v2"

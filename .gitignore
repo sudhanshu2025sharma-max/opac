@@ -1,0 +1,26 @@
+# Dependencies
+node_modules/
+.pnp
+.pnp.js
+
+# Next.js / Vercel
+.next/
+.next-build/
+out/
+.vercel/
+next-env.d.ts
+*.tsbuildinfo
+
+# Environment & Secrets
+.env
+.env*.local
+
+# Ingestion checkpoints & Python cache
+scripts/.cache/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
