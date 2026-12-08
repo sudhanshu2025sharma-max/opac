@@ -345,7 +345,8 @@ async function tryPythonSearchEngine(params: {
   didYouMean: string | null;
 } | null> {
   if (!params.config.enablePythonEngine) return null;
-  const configuredUrl = process.env.PYTHON_ENGINE_URL?.trim();
+  const configuredUrl =
+    params.config.pythonEngineUrl?.trim() || process.env.PYTHON_ENGINE_URL?.trim();
   const baseUrl = configuredUrl || (process.env.VERCEL ? "" : "http://127.0.0.1:8001");
   if (!baseUrl) return null;
 

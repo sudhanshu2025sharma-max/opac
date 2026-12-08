@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { requireAdminApiSession } from "@/lib/admin-auth";
 import { ensureTelemetryTables, logBackendEvent } from "@/lib/admin-telemetry";
+import { checkRateLimit, rateLimitResponse } from "@/lib/security";
 import { getTursoClient } from "@/lib/turso";
 
 export const runtime = "nodejs";
@@ -70,13 +71,17 @@ const ALLOWED_TABLES: Record<string, TableSpec> = {
   system_config: {
     name: "system_config",
     label: "Runtime Configuration (system_config)",
-    selectSql: "SELECT key, value, updated_by, updated_at FROM system_config",
-    searchCol: "key || ' ' || value",
+    selectSql:
+      "SELECT key, CASE WHEN key IN ('geminiApiKeyEnc', 'adminMasterPasscodeHash') OR key LIKE 'vault:%' THEN '[ENCRYPTED SECRET]' ELSE value END AS value, updated_by, updated_at FROM system_config",
+    searchCol: "key",
     orderBy: "key ASC",
   },
 };
 
 export async function GET(req: NextRequest) {
+  const rl = await checkRateLimit(req, "admin_read", 60, 60);
+  if (!rl.allowed) return rateLimitResponse(rl);
+
   const session = await requireAdminApiSession();
   if (!session) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
@@ -130,9 +135,15 @@ export async function GET(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
+  const rl = await checkRateLimit(req, "admin_db_write", 15, 60);
+  if (!rl.allowed) return rateLimitResponse(rl);
+
   const session = await requireAdminApiSession();
   if (!session) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  }
+  if (session.role !== "admin") {
+    return NextResponse.json({ error: "Only administrators can run database maintenance actions" }, { status: 403 });
   }
 
   const body = (await req.json()) as { action?: string };

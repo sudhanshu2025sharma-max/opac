@@ -1,12 +1,16 @@
 import { NextRequest, NextResponse } from "next/server";
 import { requireAdminApiSession } from "@/lib/admin-auth";
-import { ensureTelemetryTables } from "@/lib/admin-telemetry";
+import { ensureTelemetryTables, getRuntimeSystemConfig } from "@/lib/admin-telemetry";
+import { checkRateLimit, rateLimitResponse } from "@/lib/security";
 import { getTursoClient } from "@/lib/turso";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 export async function GET(req: NextRequest) {
+  const rl = await checkRateLimit(req, "admin_read", 60, 60);
+  if (!rl.allowed) return rateLimitResponse(rl);
+
   const session = await requireAdminApiSession();
   if (!session) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
@@ -65,8 +69,11 @@ export async function GET(req: NextRequest) {
   const pythonLogsPromise =
     kind === "all" || kind === "backend"
       ? (async () => {
+          const cfg = await getRuntimeSystemConfig().catch(() => null);
           const pyUrl = (
-            process.env.PYTHON_ENGINE_URL || (process.env.VERCEL ? "" : "http://127.0.0.1:8001")
+            cfg?.pythonEngineUrl?.trim() ||
+            process.env.PYTHON_ENGINE_URL ||
+            (process.env.VERCEL ? "" : "http://127.0.0.1:8001")
           ).trim();
           if (!pyUrl) return [];
           try {
@@ -99,6 +106,9 @@ export async function GET(req: NextRequest) {
 }
 
 export async function PATCH(req: NextRequest) {
+  const rl = await checkRateLimit(req, "admin_write", 30, 60);
+  if (!rl.allowed) return rateLimitResponse(rl);
+
   const session = await requireAdminApiSession();
   if (!session) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });

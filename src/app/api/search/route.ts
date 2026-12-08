@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { planLibraryQuery } from "@/lib/gemini";
 import { runHybridSearch } from "@/lib/search-engine";
+import { checkRateLimit, rateLimitResponse } from "@/lib/security";
 import type { AccessPointField, SearchFilters, SearchStrategy } from "@/lib/types";
 
 export const runtime = "nodejs";
@@ -8,6 +9,11 @@ export const dynamic = "force-dynamic";
 
 export async function POST(req: NextRequest) {
   try {
+    const rl = await checkRateLimit(req, "search", 45, 60);
+    if (!rl.allowed) {
+      return rateLimitResponse(rl, "Too many searches from your IP. Please slow down briefly.");
+    }
+
     const body = (await req.json()) as {
       query?: string;
       filters?: SearchFilters;
@@ -52,6 +58,11 @@ export async function POST(req: NextRequest) {
 }
 
 export async function GET(req: NextRequest) {
+  const rl = await checkRateLimit(req, "search", 45, 60);
+  if (!rl.allowed) {
+    return rateLimitResponse(rl, "Too many searches from your IP. Please slow down briefly.");
+  }
+
   const sp = req.nextUrl.searchParams;
   const query = (sp.get("q") ?? "").trim();
   if (!query) {

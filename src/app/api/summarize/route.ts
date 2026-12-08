@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { synthesizeLibraryAnswer } from "@/lib/gemini";
+import { checkRateLimit, rateLimitResponse } from "@/lib/security";
 import type { AggregationResult, QueryPlan, ScoredBook } from "@/lib/types";
 
 export const runtime = "nodejs";
@@ -7,6 +8,11 @@ export const dynamic = "force-dynamic";
 
 export async function POST(req: NextRequest) {
   try {
+    const rl = await checkRateLimit(req, "summarize", 15, 60);
+    if (!rl.allowed) {
+      return rateLimitResponse(rl, "Too many AI summary requests. Please wait a moment.");
+    }
+
     const body = (await req.json()) as {
       query?: string;
       plan?: QueryPlan;

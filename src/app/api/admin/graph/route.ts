@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { requireAdminApiSession } from "@/lib/admin-auth";
 import { runCypher } from "@/lib/neo4j";
+import { checkRateLimit, rateLimitResponse } from "@/lib/security";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -110,6 +111,9 @@ function buildGraphBundle(rows: RawEdgeRow[]) {
 }
 
 export async function GET(req: NextRequest) {
+  const rl = await checkRateLimit(req, "admin_graph", 45, 60);
+  if (!rl.allowed) return rateLimitResponse(rl);
+
   const session = await requireAdminApiSession();
   if (!session) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
@@ -246,9 +250,15 @@ export async function GET(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
+  const rl = await checkRateLimit(req, "admin_graph_cypher", 20, 60);
+  if (!rl.allowed) return rateLimitResponse(rl);
+
   const session = await requireAdminApiSession();
   if (!session) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  }
+  if (session.role !== "admin") {
+    return NextResponse.json({ error: "Only administrators can run custom Cypher queries" }, { status: 403 });
   }
 
   const body = (await req.json()) as { cypher?: string };
@@ -257,10 +267,11 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "Cypher statement is required" }, { status: 400 });
   }
 
-  const forbidden = /\b(CREATE|MERGE|DELETE|DETACH|SET|REMOVE|DROP|CALL\s+db\.|CALL\s+apoc\.create)\b/i;
+  const forbidden =
+    /(;|\b(CREATE|MERGE|DELETE|DETACH|SET|REMOVE|DROP|LOAD\s+CSV|FOREACH|PERIODIC\s+COMMIT|CALL\s+db\.|CALL\s+dbms\.|CALL\s+apoc\.)\b|CALL\s*\{)/i;
   if (forbidden.test(cypher)) {
     return NextResponse.json(
-      { error: "Read-only Cypher explorer only allows MATCH/OPTIONAL MATCH/RETURN queries." },
+      { error: "Read-only Cypher explorer only allows single-statement MATCH/OPTIONAL MATCH/RETURN queries." },
       { status: 400 }
     );
   }

@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { checkRateLimit, rateLimitResponse } from "@/lib/security";
 import { getTursoClient } from "@/lib/turso";
 
 export const runtime = "nodejs";
@@ -24,6 +25,9 @@ async function ensureRatingsTable() {
 
 export async function POST(req: NextRequest) {
   try {
+    const rl = await checkRateLimit(req, "ratings_write", 12, 60);
+    if (!rl.allowed) return rateLimitResponse(rl);
+
     const body = (await req.json()) as {
       query?: string;
       biblionumber?: number;
@@ -81,6 +85,9 @@ export async function POST(req: NextRequest) {
 
 export async function PATCH(req: NextRequest) {
   try {
+    const rl = await checkRateLimit(req, "ratings_write", 12, 60);
+    if (!rl.allowed) return rateLimitResponse(rl);
+
     const body = (await req.json()) as {
       ratingId?: number;
       feedbackNote?: string;
@@ -108,6 +115,9 @@ export async function PATCH(req: NextRequest) {
 
 export async function GET(req: NextRequest) {
   try {
+    const rl = await checkRateLimit(req, "ratings_read", 45, 60);
+    if (!rl.allowed) return rateLimitResponse(rl);
+
     await ensureRatingsTable();
     const db = getTursoClient();
     const queryParam = (req.nextUrl.searchParams.get("query") || "").trim();

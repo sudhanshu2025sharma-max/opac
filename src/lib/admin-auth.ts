@@ -38,6 +38,7 @@ export interface AdminAllowlistEntry {
   role: "admin" | "staff";
   added_by: string;
   active: number;
+  hasCustomPassword?: boolean;
   created_at: string;
 }
 
@@ -176,6 +177,9 @@ export async function ensureAdminTables(): Promise<void> {
       "write"
     );
     adminTablesInitialized = true;
+    await db
+      .execute("ALTER TABLE admin_users ADD COLUMN password_hash TEXT DEFAULT ''")
+      .catch(() => {});
   }
 
   const countRes = await db.execute("SELECT COUNT(*) AS cnt FROM admin_users");
@@ -201,7 +205,7 @@ export async function listAdminUsers(): Promise<AdminAllowlistEntry[]> {
   await ensureAdminTables();
   const db = getTursoClient();
   const res = await db.execute(
-    "SELECT id, email, name, role, added_by, active, created_at FROM admin_users ORDER BY id ASC"
+    "SELECT id, email, name, role, added_by, active, coalesce(password_hash, '') AS password_hash, created_at FROM admin_users ORDER BY id ASC"
   );
   return res.rows.map((r) => ({
     id: Number(r.id),
@@ -210,6 +214,7 @@ export async function listAdminUsers(): Promise<AdminAllowlistEntry[]> {
     role: String(r.role) === "staff" ? "staff" : "admin",
     added_by: String(r.added_by ?? "system"),
     active: Number(r.active ?? 1),
+    hasCustomPassword: String(r.password_hash ?? "").trim().length > 0,
     created_at: String(r.created_at ?? ""),
   }));
 }
@@ -220,7 +225,7 @@ export async function findAllowedAdmin(email: string): Promise<AdminAllowlistEnt
   await ensureAdminTables();
   const db = getTursoClient();
   const res = await db.execute({
-    sql: "SELECT id, email, name, role, added_by, active, created_at FROM admin_users WHERE LOWER(email) = ? AND active = 1 LIMIT 1",
+    sql: "SELECT id, email, name, role, added_by, active, coalesce(password_hash, '') AS password_hash, created_at FROM admin_users WHERE LOWER(email) = ? AND active = 1 LIMIT 1",
     args: [norm],
   });
   const r = res.rows[0];
@@ -232,6 +237,7 @@ export async function findAllowedAdmin(email: string): Promise<AdminAllowlistEnt
     role: String(r.role) === "staff" ? "staff" : "admin",
     added_by: String(r.added_by ?? "system"),
     active: Number(r.active ?? 1),
+    hasCustomPassword: String(r.password_hash ?? "").trim().length > 0,
     created_at: String(r.created_at ?? ""),
   };
 }
@@ -381,6 +387,28 @@ export async function requireAdminApiSession(): Promise<AdminSessionUser | null>
   return getAdminSession();
 }
 
+export function hashPassword(plain: string): string {
+  const salt = crypto.randomBytes(16).toString("hex");
+  const derived = crypto.scryptSync(plain, salt, 64).toString("hex");
+  return `scrypt:${salt}:${derived}`;
+}
+
+export function verifyPasswordHash(plain: string, stored: string): boolean {
+  if (!plain || !stored || !stored.startsWith("scrypt:")) return false;
+  const parts = stored.split(":");
+  if (parts.length !== 3) return false;
+  const [, salt, expectedHex] = parts;
+  if (!salt || !expectedHex) return false;
+  try {
+    const derived = crypto.scryptSync(plain, salt, 64);
+    const expected = Buffer.from(expectedHex, "hex");
+    if (derived.length !== expected.length) return false;
+    return crypto.timingSafeEqual(derived, expected);
+  } catch {
+    return false;
+  }
+}
+
 export function verifyPasscode(input: string): boolean {
   const configured = (process.env.ADMIN_PASSCODE || "").trim();
   if (!configured || !input) return false;
@@ -388,4 +416,234 @@ export function verifyPasscode(input: string): boolean {
   const b = Buffer.from(configured);
   if (a.length !== b.length) return false;
   return crypto.timingSafeEqual(a, b);
+}
+
+export async function getMasterPasskeyStatus(): Promise<{
+  configured: boolean;
+  source: "admin" | "env" | "none";
+}> {
+  try {
+    await ensureAdminTables();
+    const db = getTursoClient();
+    const res = await db
+      .execute(
+        "SELECT value FROM system_config WHERE key = 'adminMasterPasscodeHash' LIMIT 1"
+      )
+      .catch(() => null);
+    const dbHash = res?.rows[0]?.value ? String(res.rows[0].value).trim() : "";
+    if (dbHash.startsWith("scrypt:")) {
+      return { configured: true, source: "admin" };
+    }
+  } catch {
+    // system_config might not be initialized yet
+  }
+  const envConfigured = Boolean((process.env.ADMIN_PASSCODE || "").trim());
+  return {
+    configured: envConfigured,
+    source: envConfigured ? "env" : "none",
+  };
+}
+
+export async function hasAnyPasskeyConfigured(): Promise<boolean> {
+  const master = await getMasterPasskeyStatus();
+  if (master.configured) return true;
+  try {
+    await ensureAdminTables();
+    const db = getTursoClient();
+    const res = await db.execute(
+      "SELECT COUNT(*) AS c FROM admin_users WHERE active = 1 AND coalesce(password_hash, '') != ''"
+    );
+    return Number(res.rows[0]?.c ?? 0) > 0;
+  } catch {
+    return false;
+  }
+}
+
+export async function verifyMasterPasscode(input: string): Promise<boolean> {
+  if (!input) return false;
+  try {
+    const db = getTursoClient();
+    const res = await db
+      .execute(
+        "SELECT value FROM system_config WHERE key = 'adminMasterPasscodeHash' LIMIT 1"
+      )
+      .catch(() => null);
+    const dbHash = res?.rows[0]?.value ? String(res.rows[0].value).trim() : "";
+    if (dbHash.startsWith("scrypt:")) {
+      return verifyPasswordHash(input, dbHash);
+    }
+  } catch {
+    // Fall back cleanly to env
+  }
+  return verifyPasscode(input);
+}
+
+export async function verifyUserPasskeyCredentials(
+  email: string,
+  passcode: string
+): Promise<{
+  ok: boolean;
+  user: AdminAllowlistEntry | null;
+  reason: string;
+}> {
+  const norm = email.trim().toLowerCase();
+  if (!norm || !passcode) {
+    return { ok: false, user: null, reason: "Missing email or passcode" };
+  }
+  await ensureAdminTables();
+  const db = getTursoClient();
+  const res = await db.execute({
+    sql: "SELECT id, email, name, role, added_by, active, coalesce(password_hash, '') AS password_hash, created_at FROM admin_users WHERE LOWER(email) = ? AND active = 1 LIMIT 1",
+    args: [norm],
+  });
+  const r = res.rows[0];
+  if (!r) {
+    return {
+      ok: false,
+      user: null,
+      reason: "Passkey login attempted with unauthorized email",
+    };
+  }
+
+  const userHash = String(r.password_hash ?? "").trim();
+  const user: AdminAllowlistEntry = {
+    id: Number(r.id),
+    email: String(r.email),
+    name: String(r.name ?? ""),
+    role: String(r.role) === "staff" ? "staff" : "admin",
+    added_by: String(r.added_by ?? "system"),
+    active: Number(r.active ?? 1),
+    hasCustomPassword: userHash.length > 0,
+    created_at: String(r.created_at ?? ""),
+  };
+
+  if (userHash.length > 0) {
+    const valid = verifyPasswordHash(passcode, userHash);
+    return valid
+      ? { ok: true, user, reason: "Verified user password" }
+      : { ok: false, user: null, reason: "Invalid user password attempt" };
+  }
+
+  const masterValid = await verifyMasterPasscode(passcode);
+  return masterValid
+    ? { ok: true, user, reason: "Verified master passkey" }
+    : { ok: false, user: null, reason: "Invalid passkey attempt" };
+}
+
+export async function setMasterPasskey(
+  newPasskey: string,
+  updatedBy: string
+): Promise<void> {
+  const trimmed = newPasskey.trim();
+  if (trimmed.length < 8) {
+    throw new Error("Master passkey must be at least 8 characters long");
+  }
+  await ensureAdminTables();
+  const db = getTursoClient();
+  await db.execute(`
+    CREATE TABLE IF NOT EXISTS system_config (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL,
+      updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
+      updated_by TEXT DEFAULT 'system'
+    )
+  `);
+  const hash = hashPassword(trimmed);
+  await db.execute({
+    sql: `INSERT INTO system_config (key, value, updated_at, updated_by)
+          VALUES ('adminMasterPasscodeHash', ?, CURRENT_TIMESTAMP, ?)
+          ON CONFLICT(key) DO UPDATE SET
+            value = excluded.value,
+            updated_at = CURRENT_TIMESTAMP,
+            updated_by = excluded.updated_by`,
+    args: [hash, updatedBy],
+  });
+}
+
+export async function clearMasterPasskey(): Promise<void> {
+  const db = getTursoClient();
+  await db
+    .execute("DELETE FROM system_config WHERE key = 'adminMasterPasscodeHash'")
+    .catch(() => {});
+}
+
+export async function setUserPasswordByAdmin(
+  userId: number,
+  newPassword: string | null,
+  revokeSessions = true
+): Promise<{ email: string; cleared: boolean }> {
+  await ensureAdminTables();
+  const db = getTursoClient();
+  const existing = await db.execute({
+    sql: "SELECT id, email FROM admin_users WHERE id = ? LIMIT 1",
+    args: [userId],
+  });
+  const row = existing.rows[0];
+  if (!row) {
+    throw new Error("User not found");
+  }
+  const email = String(row.email);
+  const trimmed = (newPassword ?? "").trim();
+
+  if (!trimmed) {
+    await db.execute({
+      sql: "UPDATE admin_users SET password_hash = '' WHERE id = ?",
+      args: [userId],
+    });
+  } else {
+    if (trimmed.length < 8) {
+      throw new Error("Password must be at least 8 characters long");
+    }
+    const hash = hashPassword(trimmed);
+    await db.execute({
+      sql: "UPDATE admin_users SET password_hash = ? WHERE id = ?",
+      args: [hash, userId],
+    });
+  }
+
+  if (revokeSessions) {
+    await db.execute({
+      sql: "UPDATE admin_sessions SET revoked = 1 WHERE LOWER(email) = LOWER(?)",
+      args: [email],
+    });
+  }
+
+  return { email, cleared: !trimmed };
+}
+
+export async function changeOwnPassword(params: {
+  email: string;
+  currentPassword: string;
+  newPassword: string;
+  keepSessionId?: string;
+  revokeOthers?: boolean;
+}): Promise<{ ok: boolean; error?: string }> {
+  const verification = await verifyUserPasskeyCredentials(
+    params.email,
+    params.currentPassword.trim()
+  );
+  if (!verification.ok || !verification.user) {
+    return { ok: false, error: "Current password or passkey is incorrect" };
+  }
+
+  const trimmedNew = params.newPassword.trim();
+  if (trimmedNew.length < 8) {
+    return {
+      ok: false,
+      error: "New password must be at least 8 characters long",
+    };
+  }
+
+  const db = getTursoClient();
+  const hash = hashPassword(trimmedNew);
+  await db.execute({
+    sql: "UPDATE admin_users SET password_hash = ? WHERE id = ?",
+    args: [hash, verification.user.id],
+  });
+
+  if (params.revokeOthers && params.keepSessionId) {
+    await revokeOtherAdminSessions(params.email, params.keepSessionId);
+  }
+
+  return { ok: true };
 }

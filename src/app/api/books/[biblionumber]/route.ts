@@ -1,15 +1,21 @@
 import { NextRequest, NextResponse } from "next/server";
 import { enrichAndCacheBookCovers } from "@/lib/covers";
 import { getBookNeighborhood } from "@/lib/neo4j";
+import { checkRateLimit, rateLimitResponse } from "@/lib/security";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 export async function GET(
-  _req: NextRequest,
+  req: NextRequest,
   context: { params: Promise<{ biblionumber: string }> }
 ) {
   try {
+    const rl = await checkRateLimit(req, "book_detail", 60, 60);
+    if (!rl.allowed) {
+      return rateLimitResponse(rl);
+    }
+
     const { biblionumber } = await context.params;
     const id = Number(biblionumber);
     if (!Number.isInteger(id) || id <= 0) {

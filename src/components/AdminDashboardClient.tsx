@@ -102,6 +102,8 @@ interface OverviewData {
   config: SystemConfig;
 }
 
+type LlmProvider = "gemini" | "openai" | "anthropic" | "openai_compatible";
+
 interface SystemConfig {
   bm25fWeight: number;
   vectorWeight: number;
@@ -114,8 +116,14 @@ interface SystemConfig {
   enableSearchLogging: boolean;
   lowRatingThreshold: number;
   carouselSpeed: number;
+  llmProvider: LlmProvider;
+  llmBaseUrl: string;
   geminiModel: string;
+  embedModel: string;
+  pythonEngineUrl: string;
   googleRedirectUri: string;
+  loginMaxFailures: number;
+  loginLockoutHours: number;
 }
 
 interface ActiveSessionRow {
@@ -139,17 +147,34 @@ interface AllowlistUser {
   role: "admin" | "staff";
   added_by: string;
   active: number;
+  hasCustomPassword?: boolean;
   created_at: string;
+}
+
+interface VaultSecretSummaryRow {
+  name: string;
+  configured: boolean;
+  source: "admin" | "env" | "none";
+  maskedValue: string;
+  updatedBy: string | null;
+  updatedAt: string | null;
+  builtIn: boolean;
 }
 
 export function AdminDashboardClient({
   initialSession,
   authError,
   deniedEmail,
+  initialIpLockout,
 }: {
   initialSession: SessionState;
   authError?: string | null;
   deniedEmail?: string | null;
+  initialIpLockout?: {
+    blocked: boolean;
+    failedAttempts: number;
+    retryAfterSec: number;
+  } | null;
 }) {
   const [session, setSession] = useState<SessionState>(initialSession);
   const [activeTab, setActiveTab] = useState<TabId>("overview");
@@ -159,6 +184,11 @@ export function AdminDashboardClient({
   const [loginPasscode, setLoginPasscode] = useState("");
   const [loginError, setLoginError] = useState<string | null>(null);
   const [loginBusy, setLoginBusy] = useState(false);
+  const [ipBlockedState, setIpBlockedState] = useState<{
+    blocked: boolean;
+    failedAttempts: number;
+    retryAfterSec: number;
+  } | null>(initialIpLockout ?? null);
 
   // Overview state
   const [overview, setOverview] = useState<OverviewData | null>(null);
@@ -295,6 +325,61 @@ export function AdminDashboardClient({
   const [newAdminRole, setNewAdminRole] = useState<"admin" | "staff">("staff");
   const [configNotice, setConfigNotice] = useState<string | null>(null);
   const [copiedUri, setCopiedUri] = useState(false);
+  const [geminiStatus, setGeminiStatus] = useState<{
+    provider?: LlmProvider;
+    baseUrl?: string;
+    model: string;
+    embedModel: string;
+    configured: boolean;
+    embedConfigured?: boolean;
+    source: "admin" | "env" | "none";
+    maskedKey: string;
+  } | null>(null);
+  const [geminiKeyDraft, setGeminiKeyDraft] = useState("");
+  const [geminiSaving, setGeminiSaving] = useState(false);
+  const [geminiTesting, setGeminiTesting] = useState(false);
+  const [geminiTestResult, setGeminiTestResult] = useState<{
+    ok: boolean;
+    provider?: string;
+    modelUsed: string;
+    source: string;
+    latencyMs: number;
+    replyPreview?: string;
+    error?: string;
+  } | null>(null);
+  const [vaultSecrets, setVaultSecrets] = useState<VaultSecretSummaryRow[]>([]);
+  const [vaultKeyName, setVaultKeyName] = useState("OPENAI_API_KEY");
+  const [vaultKeyValue, setVaultKeyValue] = useState("");
+  const [vaultBusy, setVaultBusy] = useState(false);
+  const [masterPasskeyStatus, setMasterPasskeyStatus] = useState<{
+    configured: boolean;
+    source: "admin" | "env" | "none";
+  } | null>(null);
+  const [masterPasskeyDraft, setMasterPasskeyDraft] = useState("");
+  const [masterPasskeyBusy, setMasterPasskeyBusy] = useState(false);
+  const [ownCurrentPwd, setOwnCurrentPwd] = useState("");
+  const [ownNewPwd, setOwnNewPwd] = useState("");
+  const [ownRevokeOthers, setOwnRevokeOthers] = useState(true);
+  const [ownPwdBusy, setOwnPwdBusy] = useState(false);
+  const [newAdminPassword, setNewAdminPassword] = useState("");
+  const [userPwdEditingId, setUserPwdEditingId] = useState<number | null>(null);
+  const [userPwdDraft, setUserPwdDraft] = useState("");
+  const [userPwdBusy, setUserPwdBusy] = useState(false);
+  const [manualUnblockIp, setManualUnblockIp] = useState("");
+  const [currentClientIp, setCurrentClientIp] = useState<string>("");
+  const [ipLockouts, setIpLockouts] = useState<
+    {
+      ip: string;
+      failedAttempts: number;
+      firstFailedAt: number;
+      lastFailedAt: number;
+      blockedUntil: number;
+      isCurrentlyBlocked: boolean;
+      lastReason: string | null;
+      lastEmail: string | null;
+    }[]
+  >([]);
+  const [unblockingIp, setUnblockingIp] = useState<string | null>(null);
 
   const loadOverview = useCallback(async () => {
     setOverviewLoading(true);
@@ -388,6 +473,11 @@ export function AdminDashboardClient({
         setConfigDraft(d.config);
         setAllowlist(d.allowlist || []);
         setOauthInfo(d.oauth || null);
+        setGeminiStatus(d.gemini || null);
+        setVaultSecrets(d.vaultSecrets || []);
+        setMasterPasskeyStatus(d.masterPasskey || null);
+        setIpLockouts(d.ipLockouts || []);
+        setCurrentClientIp(d.currentClientIp || "");
         setRedirectUriDraft(d.config?.googleRedirectUri || d.oauth?.redirectUri || "");
       }
       if (sessRes.ok) {
@@ -433,9 +523,17 @@ export function AdminDashboardClient({
       });
       const data = await res.json();
       if (!res.ok) {
+        if (data.code === "IP_BLOCKED" || data.blocked) {
+          setIpBlockedState({
+            blocked: true,
+            failedAttempts: Number(data.failedAttempts ?? 5),
+            retryAfterSec: Number(data.retryAfterSec ?? 86400),
+          });
+        }
         setLoginError(data.error || "Sign in failed");
         return;
       }
+      setIpBlockedState(null);
       setSession((s) => ({ ...s, authenticated: true, user: data.user }));
       setLoginPasscode("");
     } catch {
@@ -520,9 +618,28 @@ export function AdminDashboardClient({
     const d = await res.json();
     if (res.ok) {
       setConfigDraft(d.config);
+      if (d.gemini) setGeminiStatus(d.gemini);
       setConfigNotice("Runtime configuration saved and active immediately.");
     } else {
       setConfigNotice(d.error || "Failed to update config");
+    }
+  }
+
+  async function resetAllConfigDefaults() {
+    setConfigNotice(null);
+    const res = await fetch("/api/admin/config", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ resetDefaults: true }),
+    });
+    const d = await res.json();
+    if (res.ok) {
+      setConfigDraft(d.config);
+      if (d.gemini) setGeminiStatus(d.gemini);
+      setRedirectUriDraft(d.config?.googleRedirectUri || "");
+      setConfigNotice("Restored all runtime settings to factory defaults (encrypted API keys preserved).");
+    } else {
+      setConfigNotice(d.error || "Failed to reset defaults");
     }
   }
 
@@ -584,6 +701,7 @@ export function AdminDashboardClient({
         email: newAdminEmail,
         name: newAdminName,
         role: newAdminRole,
+        initialPassword: newAdminPassword.trim() || undefined,
       }),
     });
     const d = await res.json();
@@ -591,7 +709,8 @@ export function AdminDashboardClient({
       setAllowlist(d.allowlist || []);
       setNewAdminEmail("");
       setNewAdminName("");
-      setConfigNotice("Authorized email added to Google SSO allowlist.");
+      setNewAdminPassword("");
+      setConfigNotice("Authorized account added to allowlist.");
     } else {
       setConfigNotice(d.error || "Failed to add member");
     }
@@ -615,10 +734,317 @@ export function AdminDashboardClient({
     else setConfigNotice(d.error || "Delete failed");
   }
 
+  async function saveGeminiSettings(e: React.FormEvent) {
+    e.preventDefault();
+    if (!configDraft) return;
+    setGeminiSaving(true);
+    setConfigNotice(null);
+    try {
+      const payload: Record<string, unknown> = {
+        llmProvider: configDraft.llmProvider,
+        llmBaseUrl: configDraft.llmBaseUrl,
+        geminiModel: configDraft.geminiModel,
+        embedModel: configDraft.embedModel,
+      };
+      if (geminiKeyDraft.trim()) {
+        payload.geminiApiKey = geminiKeyDraft.trim();
+      }
+      const res = await fetch("/api/admin/config", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const d = await res.json();
+      if (res.ok) {
+        setConfigDraft(d.config);
+        setGeminiStatus(d.gemini || null);
+        if (d.vaultSecrets) setVaultSecrets(d.vaultSecrets);
+        setGeminiKeyDraft("");
+        setConfigNotice(
+          geminiKeyDraft.trim()
+            ? `Encrypted API key, provider (${d.config.llmProvider}), and model saved.`
+            : `Updated AI provider (${d.config.llmProvider}) and model settings.`
+        );
+      } else {
+        setConfigNotice(d.error || "Failed to save AI provider settings");
+      }
+    } finally {
+      setGeminiSaving(false);
+    }
+  }
+
+  async function clearSavedGeminiKey() {
+    setGeminiSaving(true);
+    setConfigNotice(null);
+    try {
+      const res = await fetch("/api/admin/config", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ clearGeminiApiKey: true }),
+      });
+      const d = await res.json();
+      if (res.ok) {
+        setGeminiStatus(d.gemini || null);
+        if (d.vaultSecrets) setVaultSecrets(d.vaultSecrets);
+        setGeminiKeyDraft("");
+        setConfigNotice("Removed stored primary API key override (using Vault or .env fallback).");
+      } else {
+        setConfigNotice(d.error || "Failed to clear API key");
+      }
+    } finally {
+      setGeminiSaving(false);
+    }
+  }
+
+  async function handleTestGeminiConnection() {
+    setGeminiTesting(true);
+    setGeminiTestResult(null);
+    try {
+      const res = await fetch("/api/admin/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "test_gemini",
+          provider: configDraft?.llmProvider || undefined,
+          baseUrl: configDraft?.llmBaseUrl || undefined,
+          apiKey: geminiKeyDraft.trim() || undefined,
+          model: configDraft?.geminiModel || undefined,
+        }),
+      });
+      const d = await res.json();
+      if (d.result) {
+        setGeminiTestResult(d.result);
+      } else {
+        setGeminiTestResult({
+          ok: false,
+          provider: configDraft?.llmProvider,
+          modelUsed: configDraft?.geminiModel || "unknown",
+          source: "none",
+          latencyMs: 0,
+          error: d.error || "Test failed",
+        });
+      }
+    } catch {
+      setGeminiTestResult({
+        ok: false,
+        provider: configDraft?.llmProvider,
+        modelUsed: configDraft?.geminiModel || "unknown",
+        source: "none",
+        latencyMs: 0,
+        error: "Network error while testing LLM connection",
+      });
+    } finally {
+      setGeminiTesting(false);
+    }
+  }
+
+  async function handleSaveVaultSecret(e: React.FormEvent) {
+    e.preventDefault();
+    if (!vaultKeyName.trim() || !vaultKeyValue.trim()) return;
+    setVaultBusy(true);
+    setConfigNotice(null);
+    try {
+      const res = await fetch("/api/admin/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "save_vault_secret",
+          secretName: vaultKeyName.trim(),
+          secretValue: vaultKeyValue.trim(),
+        }),
+      });
+      const d = await res.json();
+      if (res.ok) {
+        setVaultSecrets(d.vaultSecrets || []);
+        if (d.gemini) setGeminiStatus(d.gemini);
+        setVaultKeyValue("");
+        setConfigNotice(`Encrypted secret ${vaultKeyName.trim().toUpperCase()} saved to Vault.`);
+      } else {
+        setConfigNotice(d.error || "Failed to store Vault secret");
+      }
+    } finally {
+      setVaultBusy(false);
+    }
+  }
+
+  async function handleDeleteVaultSecret(secretName: string) {
+    setVaultBusy(true);
+    setConfigNotice(null);
+    try {
+      const res = await fetch("/api/admin/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "delete_vault_secret", secretName }),
+      });
+      const d = await res.json();
+      if (res.ok) {
+        setVaultSecrets(d.vaultSecrets || []);
+        if (d.gemini) setGeminiStatus(d.gemini);
+        setConfigNotice(`Cleared stored DB secret for ${secretName}.`);
+      } else {
+        setConfigNotice(d.error || "Failed to delete Vault secret");
+      }
+    } finally {
+      setVaultBusy(false);
+    }
+  }
+
+  async function handleChangeOwnPassword(e: React.FormEvent) {
+    e.preventDefault();
+    setOwnPwdBusy(true);
+    setConfigNotice(null);
+    try {
+      const res = await fetch("/api/admin/password", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "change_own",
+          currentPassword: ownCurrentPwd,
+          newPassword: ownNewPwd,
+          revokeOthers: ownRevokeOthers,
+        }),
+      });
+      const d = await res.json();
+      if (res.ok) {
+        setOwnCurrentPwd("");
+        setOwnNewPwd("");
+        if (d.allowlist) setAllowlist(d.allowlist);
+        setConfigNotice(d.message || "Your password was updated.");
+      } else {
+        setConfigNotice(d.error || "Password update failed");
+      }
+    } finally {
+      setOwnPwdBusy(false);
+    }
+  }
+
+  async function handleSetUserPassword(userId: number, clearPassword = false) {
+    setUserPwdBusy(true);
+    setConfigNotice(null);
+    try {
+      const res = await fetch("/api/admin/password", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "set_user_password",
+          userId,
+          newPassword: clearPassword ? undefined : userPwdDraft,
+          clearPassword,
+          revokeSessions: true,
+        }),
+      });
+      const d = await res.json();
+      if (res.ok) {
+        if (d.allowlist) setAllowlist(d.allowlist);
+        setUserPwdEditingId(null);
+        setUserPwdDraft("");
+        setConfigNotice(d.message || "User password updated.");
+      } else {
+        setConfigNotice(d.error || "Failed to update user password");
+      }
+    } finally {
+      setUserPwdBusy(false);
+    }
+  }
+
+  async function handleSaveMasterPasskey(e: React.FormEvent) {
+    e.preventDefault();
+    if (!masterPasskeyDraft.trim()) return;
+    setMasterPasskeyBusy(true);
+    setConfigNotice(null);
+    try {
+      const res = await fetch("/api/admin/password", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "set_master_passkey",
+          newPasskey: masterPasskeyDraft,
+        }),
+      });
+      const d = await res.json();
+      if (res.ok) {
+        setMasterPasskeyStatus(d.masterPasskey || null);
+        setMasterPasskeyDraft("");
+        setConfigNotice(d.message || "Global Master Passkey updated.");
+      } else {
+        setConfigNotice(d.error || "Failed to update Master Passkey");
+      }
+    } finally {
+      setMasterPasskeyBusy(false);
+    }
+  }
+
+  async function handleClearMasterPasskey() {
+    setMasterPasskeyBusy(true);
+    setConfigNotice(null);
+    try {
+      const res = await fetch("/api/admin/password", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "clear_master_passkey" }),
+      });
+      const d = await res.json();
+      if (res.ok) {
+        setMasterPasskeyStatus(d.masterPasskey || null);
+        setConfigNotice(d.message || "Cleared DB Master Passkey override.");
+      } else {
+        setConfigNotice(d.error || "Failed to clear Master Passkey override");
+      }
+    } finally {
+      setMasterPasskeyBusy(false);
+    }
+  }
+
+  async function handleUnblockAllIps() {
+    setConfigNotice(null);
+    const res = await fetch("/api/admin/config", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "unblock_all_ips" }),
+    });
+    const d = await res.json();
+    if (res.ok) {
+      setIpLockouts([]);
+      setConfigNotice(`Cleared ${d.clearedCount ?? 0} IP lockout records.`);
+    } else {
+      setConfigNotice(d.error || "Failed to clear all IP lockouts");
+    }
+  }
+
+  async function handleUnblockIp(ip: string) {
+    setUnblockingIp(ip);
+    setConfigNotice(null);
+    try {
+      const res = await fetch("/api/admin/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "unblock_ip", ip }),
+      });
+      const d = await res.json();
+      if (res.ok) {
+        setIpLockouts(d.ipLockouts || []);
+        setConfigNotice(`Unblocked IP address ${ip}.`);
+      } else {
+        setConfigNotice(d.error || "Failed to unblock IP");
+      }
+    } finally {
+      setUnblockingIp(null);
+    }
+  }
+
   // Unauthenticated View (Restricted Auth Gate)
   if (!session.authenticated) {
+    const isIpLocked = Boolean(ipBlockedState?.blocked) || authError === "ip_blocked";
+    const lockHoursLeft = Math.max(
+      1,
+      Math.ceil((ipBlockedState?.retryAfterSec || 86400) / 3600)
+    );
     const friendlyAuthError =
-      authError === "not_authorized"
+      isIpLocked
+        ? `This IP address is blocked for 24 hours after 5 failed login attempts. No account login (Passkey or Google SSO) is permitted from this IP for ~${lockHoursLeft}h.`
+        : authError === "rate_limited"
+        ? "Too many authentication requests from this IP. Please wait a few minutes."
+        : authError === "not_authorized"
         ? `Access denied: ${deniedEmail || "that Google account"} is not on the authorized library staff allowlist.`
         : authError === "google_not_configured"
         ? "Google OAuth environment credentials are not configured yet."
@@ -661,7 +1087,7 @@ export function AdminDashboardClient({
               </div>
             )}
 
-            {session.googleSsoConfigured && (
+            {session.googleSsoConfigured && !isIpLocked && (
               <div className="mb-5">
                 <a
                   href="/api/auth/google"
@@ -693,7 +1119,7 @@ export function AdminDashboardClient({
               </div>
             )}
 
-            {session.passkeyConfigured && (
+            {session.passkeyConfigured && !isIpLocked && (
               <form
                 onSubmit={handlePasskeyLogin}
                 className="space-y-3 border-t border-slate-200 pt-4"
@@ -1943,18 +2369,29 @@ export function AdminDashboardClient({
                 </div>
               )}
 
-              {/* Runtime Search & UI Parameters */}
-              {configDraft && (
+              {/* Runtime Search, Engine URL & Security Policy Controls (100% Admin Control) */}
+              {configDraft && session.user?.role === "admin" && (
                 <form
                   onSubmit={saveConfigChanges}
                   className="rounded-2xl border border-slate-200 bg-white p-5"
                 >
-                  <h3 className="text-sm font-bold text-slate-950">
-                    Live Search Ranking Weights & Runtime Behavior
-                  </h3>
-                  <p className="mt-0.5 text-xs text-slate-600">
-                    Changes take effect immediately across both Python GraphRAG and Turso Vercel fallback.
-                  </p>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h3 className="text-sm font-bold text-slate-950">
+                        100% Runtime Engine, Ranking & Security Policy Settings
+                      </h3>
+                      <p className="mt-0.5 text-xs text-slate-600">
+                        Full control without relying on .env files. Changes take effect immediately across Vercel & local services.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={resetAllConfigDefaults}
+                      className="rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-50"
+                    >
+                      Reset Settings to Defaults
+                    </button>
+                  </div>
 
                   <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-3">
                     <div>
@@ -1965,7 +2402,7 @@ export function AdminDashboardClient({
                         type="number"
                         step="0.02"
                         min="0"
-                        max="2"
+                        max="10"
                         value={configDraft.bm25fWeight}
                         onChange={(e) =>
                           setConfigDraft({ ...configDraft, bm25fWeight: Number(e.target.value) })
@@ -1981,7 +2418,7 @@ export function AdminDashboardClient({
                         type="number"
                         step="0.02"
                         min="0"
-                        max="2"
+                        max="10"
                         value={configDraft.vectorWeight}
                         onChange={(e) =>
                           setConfigDraft({ ...configDraft, vectorWeight: Number(e.target.value) })
@@ -1997,7 +2434,7 @@ export function AdminDashboardClient({
                         type="number"
                         step="0.02"
                         min="0"
-                        max="2"
+                        max="10"
                         value={configDraft.graphWeight}
                         onChange={(e) =>
                           setConfigDraft({ ...configDraft, graphWeight: Number(e.target.value) })
@@ -2013,7 +2450,7 @@ export function AdminDashboardClient({
                         type="number"
                         step="0.05"
                         min="0"
-                        max="2"
+                        max="10"
                         value={configDraft.exactWeight}
                         onChange={(e) =>
                           setConfigDraft({ ...configDraft, exactWeight: Number(e.target.value) })
@@ -2028,7 +2465,7 @@ export function AdminDashboardClient({
                       <input
                         type="number"
                         min="1"
-                        max="120"
+                        max="200"
                         value={configDraft.rrfK}
                         onChange={(e) =>
                           setConfigDraft({ ...configDraft, rrfK: Number(e.target.value) })
@@ -2044,7 +2481,7 @@ export function AdminDashboardClient({
                         type="number"
                         step="0.5"
                         min="0"
-                        max="30"
+                        max="60"
                         value={configDraft.carouselSpeed}
                         onChange={(e) =>
                           setConfigDraft({ ...configDraft, carouselSpeed: Number(e.target.value) })
@@ -2070,15 +2507,65 @@ export function AdminDashboardClient({
                         className="w-full rounded-xl border border-slate-300 px-3 py-2 text-xs"
                       />
                     </div>
+                    <div>
+                      <label className="mb-1 block text-xs font-semibold text-slate-700">
+                        Login Max Failed Tries (before IP Ban)
+                      </label>
+                      <input
+                        type="number"
+                        min="3"
+                        max="20"
+                        value={configDraft.loginMaxFailures ?? 5}
+                        onChange={(e) =>
+                          setConfigDraft({
+                            ...configDraft,
+                            loginMaxFailures: Number(e.target.value),
+                          })
+                        }
+                        className="w-full rounded-xl border border-slate-300 px-3 py-2 text-xs"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-xs font-semibold text-slate-700">
+                        IP Lockout Duration (Hours)
+                      </label>
+                      <input
+                        type="number"
+                        min="1"
+                        max="168"
+                        value={configDraft.loginLockoutHours ?? 24}
+                        onChange={(e) =>
+                          setConfigDraft({
+                            ...configDraft,
+                            loginLockoutHours: Number(e.target.value),
+                          })
+                        }
+                        className="w-full rounded-xl border border-slate-300 px-3 py-2 text-xs"
+                      />
+                    </div>
                     <div className="sm:col-span-2">
                       <label className="mb-1 block text-xs font-semibold text-slate-700">
-                        Summary LLM Model
+                        Python GraphRAG Engine URL Override (PYTHON_ENGINE_URL)
+                      </label>
+                      <input
+                        type="url"
+                        value={configDraft.pythonEngineUrl ?? ""}
+                        onChange={(e) =>
+                          setConfigDraft({ ...configDraft, pythonEngineUrl: e.target.value })
+                        }
+                        placeholder="http://127.0.0.1:8001 or public ngrok/cloud URL"
+                        className="w-full rounded-xl border border-slate-300 px-3 py-2 font-mono text-xs"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-xs font-semibold text-slate-700">
+                        Embedding Model (768d)
                       </label>
                       <input
                         type="text"
-                        value={configDraft.geminiModel}
+                        value={configDraft.embedModel ?? "gemini-embedding-001"}
                         onChange={(e) =>
-                          setConfigDraft({ ...configDraft, geminiModel: e.target.value })
+                          setConfigDraft({ ...configDraft, embedModel: e.target.value })
                         }
                         className="w-full rounded-xl border border-slate-300 px-3 py-2 font-mono text-xs"
                       />
@@ -2142,18 +2629,434 @@ export function AdminDashboardClient({
                 </form>
               )}
 
-              {/* Authorized Gmail / Staff Allowlist */}
+              {/* Universal Multi-Provider AI Studio (Any API Key / Any Provider) */}
+              {configDraft && session.user?.role === "admin" && (
+                <form
+                  onSubmit={saveGeminiSettings}
+                  className="rounded-2xl border border-slate-200 bg-white p-5"
+                >
+                  <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h3 className="text-sm font-bold text-slate-950">
+                        Universal AI Provider, Any API Key & Live Model Tester
+                      </h3>
+                      <p className="text-xs text-slate-600">
+                        Works with Google Gemini, OpenAI, Anthropic Claude, Groq, OpenRouter, DeepSeek, or custom OpenAI-compatible endpoints. Keys are AES-256-GCM encrypted in Turso.
+                      </p>
+                    </div>
+                    <span
+                      className={`rounded-lg px-2.5 py-1 text-xs font-bold ${
+                        geminiStatus?.configured
+                          ? geminiStatus.source === "admin"
+                            ? "bg-emerald-50 text-emerald-800"
+                            : "bg-sky-50 text-sky-800"
+                          : "bg-rose-50 text-rose-800"
+                      }`}
+                    >
+                      {geminiStatus?.source === "admin"
+                        ? `Encrypted DB Key (${geminiStatus.maskedKey})`
+                        : geminiStatus?.source === "env"
+                          ? `.env Fallback (${geminiStatus.maskedKey})`
+                          : "No Key Configured"}
+                    </span>
+                  </div>
+
+                  {/* Quick Provider + Endpoint Presets */}
+                  <div className="mb-3 flex flex-wrap gap-1.5">
+                    {[
+                      { label: "Google Gemini", provider: "gemini" as const, baseUrl: "", model: "gemini-2.5-flash" },
+                      { label: "OpenAI", provider: "openai" as const, baseUrl: "", model: "gpt-4o-mini" },
+                      { label: "Anthropic Claude", provider: "anthropic" as const, baseUrl: "", model: "claude-3-5-haiku-latest" },
+                      { label: "Groq", provider: "openai_compatible" as const, baseUrl: "https://api.groq.com/openai/v1", model: "llama-3.3-70b-versatile" },
+                      { label: "OpenRouter", provider: "openai_compatible" as const, baseUrl: "https://openrouter.ai/api/v1", model: "openai/gpt-4o-mini" },
+                      { label: "DeepSeek", provider: "openai_compatible" as const, baseUrl: "https://api.deepseek.com/v1", model: "deepseek-chat" },
+                      { label: "Local Ollama", provider: "openai_compatible" as const, baseUrl: "http://127.0.0.1:11434/v1", model: "llama3.2" },
+                    ].map((preset) => (
+                      <button
+                        key={preset.label}
+                        type="button"
+                        onClick={() =>
+                          setConfigDraft({
+                            ...configDraft,
+                            llmProvider: preset.provider,
+                            llmBaseUrl: preset.baseUrl,
+                            geminiModel: preset.model,
+                          })
+                        }
+                        className={`rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition ${
+                          configDraft.llmProvider === preset.provider &&
+                          (configDraft.llmBaseUrl || "") === preset.baseUrl
+                            ? "border-[#0f2942] bg-[#0f2942] text-white"
+                            : "border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100"
+                        }`}
+                      >
+                        {preset.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                    <div>
+                      <label className="mb-1 block text-xs font-semibold text-slate-700">
+                        Active AI Provider Protocol
+                      </label>
+                      <select
+                        value={configDraft.llmProvider || "gemini"}
+                        onChange={(e) =>
+                          setConfigDraft({
+                            ...configDraft,
+                            llmProvider: e.target.value as LlmProvider,
+                          })
+                        }
+                        className="w-full rounded-xl border border-slate-300 bg-slate-50 px-3 py-2 text-xs font-semibold text-[#0f2942] focus:border-[#0f2942] focus:bg-white focus:outline-none"
+                      >
+                        <option value="gemini">Google Gemini (generativelanguage.googleapis.com)</option>
+                        <option value="openai">OpenAI (api.openai.com)</option>
+                        <option value="anthropic">Anthropic Claude (api.anthropic.com)</option>
+                        <option value="openai_compatible">OpenAI-Compatible (Groq / OpenRouter / Custom Base URL)</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-xs font-semibold text-slate-700">
+                        Active Chat Model Name
+                      </label>
+                      <input
+                        type="text"
+                        value={configDraft.geminiModel}
+                        onChange={(e) =>
+                          setConfigDraft({ ...configDraft, geminiModel: e.target.value })
+                        }
+                        placeholder="gemini-2.5-flash / gpt-4o-mini / claude-3-5-haiku-latest"
+                        className="w-full rounded-xl border border-slate-300 bg-slate-50 px-3 py-2 font-mono text-xs text-[#0f2942] focus:border-[#0f2942] focus:bg-white focus:outline-none"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-xs font-semibold text-slate-700">
+                        Active API Key (Any Key Format - Write-Only Encrypted Storage)
+                      </label>
+                      <input
+                        type="password"
+                        autoComplete="new-password"
+                        value={geminiKeyDraft}
+                        onChange={(e) => setGeminiKeyDraft(e.target.value)}
+                        placeholder={
+                          geminiStatus?.configured
+                            ? `Active (${geminiStatus.maskedKey}) - paste any new API key to replace`
+                            : "Paste AIza..., sk-..., sk-ant-..., gsk_..., or custom key"
+                        }
+                        className="w-full rounded-xl border border-slate-300 bg-slate-50 px-3 py-2 font-mono text-xs text-[#0f2942] focus:border-[#0f2942] focus:bg-white focus:outline-none"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-xs font-semibold text-slate-700">
+                        Custom API Base URL (Required for OpenRouter / Groq / Ollama)
+                      </label>
+                      <input
+                        type="url"
+                        value={configDraft.llmBaseUrl ?? ""}
+                        onChange={(e) =>
+                          setConfigDraft({ ...configDraft, llmBaseUrl: e.target.value })
+                        }
+                        placeholder="Optional: https://api.groq.com/openai/v1"
+                        className="w-full rounded-xl border border-slate-300 bg-slate-50 px-3 py-2 font-mono text-xs text-[#0f2942] focus:border-[#0f2942] focus:bg-white focus:outline-none"
+                      />
+                    </div>
+                  </div>
+
+                  {geminiTestResult && (
+                    <div
+                      className={`mt-3 rounded-xl border px-3.5 py-2.5 text-xs ${
+                        geminiTestResult.ok
+                          ? "border-emerald-200 bg-emerald-50 text-emerald-950"
+                          : "border-rose-200 bg-rose-50 text-rose-950"
+                      }`}
+                    >
+                      {geminiTestResult.ok ? (
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="font-semibold">
+                            Model Probe Passed ({geminiTestResult.provider || configDraft.llmProvider}):{" "}
+                            <span className="font-mono">{geminiTestResult.modelUsed}</span> replied &quot;
+                            {geminiTestResult.replyPreview}&quot;
+                          </span>
+                          <span className="font-mono text-[11px] font-bold">
+                            {geminiTestResult.latencyMs}ms · source: {geminiTestResult.source}
+                          </span>
+                        </div>
+                      ) : (
+                        <div>
+                          <span className="font-semibold">
+                            Model Probe Failed ({geminiTestResult.provider || configDraft.llmProvider} /{" "}
+                            {geminiTestResult.modelUsed}):
+                          </span>{" "}
+                          {geminiTestResult.error}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  <div className="mt-4 flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      {geminiStatus?.source === "admin" && (
+                        <button
+                          type="button"
+                          disabled={geminiSaving}
+                          onClick={clearSavedGeminiKey}
+                          className="rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-semibold text-rose-800 hover:bg-rose-100 disabled:opacity-50"
+                        >
+                          Clear Saved Primary Key
+                        </button>
+                      )}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={geminiTesting}
+                        onClick={handleTestGeminiConnection}
+                        className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-900 hover:bg-slate-50 disabled:opacity-50"
+                      >
+                        <Sparkles className="h-3.5 w-3.5 text-[#0f2942]" />
+                        {geminiTesting ? "Testing Model..." : "Test Model Connection"}
+                      </button>
+                      <button
+                        type="submit"
+                        disabled={geminiSaving}
+                        className="inline-flex items-center gap-1.5 rounded-xl bg-[#0f2942] px-4 py-2 text-xs font-semibold text-white hover:bg-[#173b5e] disabled:opacity-50"
+                      >
+                        <Save className="h-3.5 w-3.5" />
+                        {geminiSaving ? "Encrypting & Saving..." : "Save Provider, Model & Key"}
+                      </button>
+                    </div>
+                  </div>
+                </form>
+              )}
+
+              {/* Encrypted Any-API-Key & Secrets Vault (Admin Only) */}
+              {session.user?.role === "admin" && (
+                <div className="rounded-2xl border border-slate-200 bg-white p-5">
+                  <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h3 className="text-sm font-bold text-slate-950">
+                        Encrypted API Keys & Environment Secrets Vault
+                      </h3>
+                      <p className="text-xs text-slate-600">
+                        Add or rotate any key (Gemini, OpenAI, Anthropic, Groq, OpenRouter, Google Books, or custom keys) without editing .env files. Raw values are never sent back to the browser.
+                      </p>
+                    </div>
+                    <span className="rounded-lg bg-slate-100 px-2.5 py-1 text-xs font-bold text-slate-700">
+                      AES-256-GCM Encrypted
+                    </span>
+                  </div>
+
+                  <form
+                    onSubmit={handleSaveVaultSecret}
+                    className="mb-4 grid grid-cols-1 gap-2 sm:grid-cols-5"
+                  >
+                    <input
+                      type="text"
+                      required
+                      value={vaultKeyName}
+                      onChange={(e) => setVaultKeyName(e.target.value)}
+                      placeholder="KEY_NAME (e.g. OPENAI_API_KEY)"
+                      className="rounded-xl border border-slate-300 px-3 py-2 font-mono text-xs uppercase sm:col-span-2"
+                    />
+                    <input
+                      type="password"
+                      autoComplete="new-password"
+                      required
+                      value={vaultKeyValue}
+                      onChange={(e) => setVaultKeyValue(e.target.value)}
+                      placeholder="Paste any API key or token value"
+                      className="rounded-xl border border-slate-300 px-3 py-2 font-mono text-xs sm:col-span-2"
+                    />
+                    <button
+                      type="submit"
+                      disabled={vaultBusy}
+                      className="rounded-xl bg-[#0f2942] px-3 py-2 text-xs font-semibold text-white hover:bg-[#173b5e] disabled:opacity-50"
+                    >
+                      {vaultBusy ? "Encrypting..." : "Store Key"}
+                    </button>
+                  </form>
+
+                  <div className="divide-y divide-slate-100 rounded-xl border border-slate-200">
+                    {vaultSecrets.map((s) => (
+                      <div
+                        key={s.name}
+                        className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 text-xs"
+                      >
+                        <div>
+                          <span className="font-mono font-bold text-slate-950">{s.name}</span>
+                          {s.source === "admin" ? (
+                            <span className="ml-2 rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-bold text-emerald-800">
+                              DB Vault ({s.maskedValue})
+                            </span>
+                          ) : s.source === "env" ? (
+                            <span className="ml-2 rounded bg-sky-100 px-1.5 py-0.5 text-[10px] font-bold text-sky-800">
+                              .env ({s.maskedValue})
+                            </span>
+                          ) : (
+                            <span className="ml-2 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-bold text-slate-600">
+                              Not Set
+                            </span>
+                          )}
+                          {s.updatedBy && (
+                            <span className="ml-2 text-[11px] text-slate-500">
+                              Updated by {s.updatedBy}
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setVaultKeyName(s.name)}
+                            className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-50"
+                          >
+                            Edit
+                          </button>
+                          {s.source === "admin" && (
+                            <button
+                              type="button"
+                              disabled={vaultBusy}
+                              onClick={() => handleDeleteVaultSecret(s.name)}
+                              className="rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1 text-[11px] font-semibold text-rose-800 hover:bg-rose-100 disabled:opacity-50"
+                            >
+                              Delete DB Key
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* Account Passwords & Master Passkey (Self-Service for ALL Users + Admin Override) */}
+              <div className="rounded-2xl border border-slate-200 bg-white p-5">
+                <div className="mb-3 flex items-center gap-2">
+                  <KeyRound className="h-4 w-4 text-[#0f2942]" />
+                  <div>
+                    <h3 className="text-sm font-bold text-slate-950">
+                      Password & Passkey Management
+                    </h3>
+                    <p className="text-xs text-slate-600">
+                      Update your personal account password ({session.user?.email}). Administrators can also rotate the Global Master Passkey and set passwords for any user below.
+                    </p>
+                  </div>
+                </div>
+
+                <form
+                  onSubmit={handleChangeOwnPassword}
+                  className="grid grid-cols-1 gap-3 rounded-xl border border-slate-200 bg-slate-50 p-4 sm:grid-cols-3"
+                >
+                  <div>
+                    <label className="mb-1 block text-xs font-semibold text-slate-700">
+                      Current Password / Passkey
+                    </label>
+                    <input
+                      type="password"
+                      required
+                      value={ownCurrentPwd}
+                      onChange={(e) => setOwnCurrentPwd(e.target.value)}
+                      placeholder="Current password"
+                      className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-xs font-semibold text-slate-700">
+                      New Personal Password (min 8 chars)
+                    </label>
+                    <input
+                      type="password"
+                      required
+                      minLength={8}
+                      value={ownNewPwd}
+                      onChange={(e) => setOwnNewPwd(e.target.value)}
+                      placeholder="New password"
+                      className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs"
+                    />
+                  </div>
+                  <div className="flex flex-col justify-end gap-2">
+                    <label className="flex items-center gap-2 text-[11px] font-medium text-slate-700">
+                      <input
+                        type="checkbox"
+                        checked={ownRevokeOthers}
+                        onChange={(e) => setOwnRevokeOthers(e.target.checked)}
+                      />
+                      Sign out my other sessions
+                    </label>
+                    <button
+                      type="submit"
+                      disabled={ownPwdBusy}
+                      className="rounded-xl bg-[#0f2942] px-4 py-2 text-xs font-semibold text-white hover:bg-[#173b5e] disabled:opacity-50"
+                    >
+                      {ownPwdBusy ? "Updating..." : "Change My Password"}
+                    </button>
+                  </div>
+                </form>
+
+                {session.user?.role === "admin" && (
+                  <form
+                    onSubmit={handleSaveMasterPasskey}
+                    className="mt-4 flex flex-wrap items-end justify-between gap-3 rounded-xl border border-slate-200 p-4"
+                  >
+                    <div className="min-w-[240px] flex-1">
+                      <div className="mb-1 flex items-center gap-2">
+                        <label className="text-xs font-semibold text-slate-800">
+                          Global Shared Master Passkey (for users without a custom password)
+                        </label>
+                        <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-bold text-slate-700">
+                          {masterPasskeyStatus?.source === "admin"
+                            ? "DB Scrypt Override Active"
+                            : masterPasskeyStatus?.source === "env"
+                              ? ".env ADMIN_PASSCODE Active"
+                              : "Not Set"}
+                        </span>
+                      </div>
+                      <input
+                        type="password"
+                        required
+                        minLength={8}
+                        value={masterPasskeyDraft}
+                        onChange={(e) => setMasterPasskeyDraft(e.target.value)}
+                        placeholder="Enter new shared Master Passkey (min 8 chars)"
+                        className="w-full rounded-xl border border-slate-300 bg-slate-50 px-3 py-2 text-xs"
+                      />
+                    </div>
+                    <div className="flex items-center gap-2">
+                      {masterPasskeyStatus?.source === "admin" && (
+                        <button
+                          type="button"
+                          disabled={masterPasskeyBusy}
+                          onClick={handleClearMasterPasskey}
+                          className="rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-semibold text-rose-800 hover:bg-rose-100 disabled:opacity-50"
+                        >
+                          Revert to .env
+                        </button>
+                      )}
+                      <button
+                        type="submit"
+                        disabled={masterPasskeyBusy}
+                        className="rounded-xl bg-[#0f2942] px-4 py-2 text-xs font-semibold text-white hover:bg-[#173b5e] disabled:opacity-50"
+                      >
+                        {masterPasskeyBusy ? "Saving..." : "Set Master Passkey"}
+                      </button>
+                    </div>
+                  </form>
+                )}
+              </div>
+
+              {/* Authorized Gmail / Staff Allowlist (Admin Only) */}
+              {session.user?.role === "admin" && (
               <div className="rounded-2xl border border-slate-200 bg-white p-5">
                 <div className="mb-3 flex items-center gap-2">
                   <Users className="h-4 w-4 text-[#0f2942]" />
                   <h3 className="text-sm font-bold text-slate-950">
-                    Authorized Admin & Staff Emails (Google SSO Allowlist)
+                    Authorized Admin & Staff Users (Google SSO + Password Management)
                   </h3>
                 </div>
 
                 <form
                   onSubmit={addAllowlistMember}
-                  className="mb-4 grid grid-cols-1 gap-2 sm:grid-cols-4"
+                  className="mb-4 grid grid-cols-1 gap-2 sm:grid-cols-5"
                 >
                   <input
                     type="email"
@@ -2168,6 +3071,14 @@ export function AdminDashboardClient({
                     value={newAdminName}
                     onChange={(e) => setNewAdminName(e.target.value)}
                     placeholder="Staff Name"
+                    className="rounded-xl border border-slate-300 px-3 py-2 text-xs"
+                  />
+                  <input
+                    type="password"
+                    autoComplete="new-password"
+                    value={newAdminPassword}
+                    onChange={(e) => setNewAdminPassword(e.target.value)}
+                    placeholder="Initial password (opt.)"
                     className="rounded-xl border border-slate-300 px-3 py-2 text-xs"
                   />
                   <div className="flex gap-2">
@@ -2191,48 +3102,216 @@ export function AdminDashboardClient({
 
                 <div className="divide-y divide-slate-100 rounded-xl border border-slate-200">
                   {allowlist.map((u) => (
-                    <div
-                      key={u.id}
-                      className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 text-xs"
-                    >
-                      <div>
-                        <div className="font-semibold text-slate-950">
-                          {u.email}{" "}
-                          <span className="ml-1 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-bold uppercase text-slate-700">
-                            {u.role}
-                          </span>
-                          {u.active === 0 && (
-                            <span className="ml-1 rounded bg-rose-100 px-1.5 py-0.5 text-[10px] font-bold text-rose-800">
-                              Disabled
+                    <div key={u.id} className="px-3.5 py-2.5 text-xs">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <div className="font-semibold text-slate-950">
+                            {u.email}{" "}
+                            <span className="ml-1 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-bold uppercase text-slate-700">
+                              {u.role}
                             </span>
-                          )}
+                            {u.hasCustomPassword ? (
+                              <span className="ml-1 rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-bold text-emerald-800">
+                                Custom Password
+                              </span>
+                            ) : (
+                              <span className="ml-1 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold text-slate-600">
+                                Uses Master Passkey
+                              </span>
+                            )}
+                            {u.active === 0 && (
+                              <span className="ml-1 rounded bg-rose-100 px-1.5 py-0.5 text-[10px] font-bold text-rose-800">
+                                Disabled
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-[11px] text-slate-500">
+                            {u.name || "Unnamed"} · Added by {u.added_by}
+                          </div>
                         </div>
-                        <div className="text-[11px] text-slate-500">
-                          {u.name || "Unnamed"} · Added by {u.added_by}
-                        </div>
-                      </div>
-                      <div className="flex items-center gap-2">
-                        <button
-                          type="button"
-                          onClick={() => toggleMemberActive(u.id, u.active === 1)}
-                          className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-50"
-                        >
-                          {u.active === 1 ? "Disable" : "Enable"}
-                        </button>
-                        {u.email !== session.user?.email && (
+                        <div className="flex flex-wrap items-center gap-2">
                           <button
                             type="button"
-                            onClick={() => removeMember(u.id)}
-                            className="rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1 text-[11px] font-semibold text-rose-800 hover:bg-rose-100"
+                            onClick={() => {
+                              if (userPwdEditingId === u.id) {
+                                setUserPwdEditingId(null);
+                                setUserPwdDraft("");
+                              } else {
+                                setUserPwdEditingId(u.id);
+                                setUserPwdDraft("");
+                              }
+                            }}
+                            className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-800 hover:bg-slate-50"
                           >
-                            Remove
+                            {userPwdEditingId === u.id ? "Cancel" : "Set Password"}
                           </button>
-                        )}
+                          <button
+                            type="button"
+                            onClick={() => toggleMemberActive(u.id, u.active === 1)}
+                            className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-50"
+                          >
+                            {u.active === 1 ? "Disable" : "Enable"}
+                          </button>
+                          {u.email !== session.user?.email && (
+                            <button
+                              type="button"
+                              onClick={() => removeMember(u.id)}
+                              className="rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1 text-[11px] font-semibold text-rose-800 hover:bg-rose-100"
+                            >
+                              Remove
+                            </button>
+                          )}
+                        </div>
                       </div>
+
+                      {userPwdEditingId === u.id && (
+                        <div className="mt-2.5 flex flex-wrap items-center gap-2 rounded-xl border border-slate-200 bg-slate-50 p-2.5">
+                          <input
+                            type="password"
+                            autoComplete="new-password"
+                            value={userPwdDraft}
+                            onChange={(e) => setUserPwdDraft(e.target.value)}
+                            placeholder={`New password for ${u.email} (min 8 chars)`}
+                            className="min-w-[220px] flex-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
+                          />
+                          <button
+                            type="button"
+                            disabled={userPwdBusy || userPwdDraft.trim().length < 8}
+                            onClick={() => handleSetUserPassword(u.id, false)}
+                            className="rounded-lg bg-[#0f2942] px-3 py-1.5 text-[11px] font-semibold text-white disabled:opacity-50"
+                          >
+                            {userPwdBusy ? "Saving..." : "Save Password"}
+                          </button>
+                          {u.hasCustomPassword && (
+                            <button
+                              type="button"
+                              disabled={userPwdBusy}
+                              onClick={() => handleSetUserPassword(u.id, true)}
+                              className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-1.5 text-[11px] font-semibold text-amber-900 hover:bg-amber-100 disabled:opacity-50"
+                            >
+                              Reset to Master Passkey
+                            </button>
+                          )}
+                        </div>
+                      )}
                     </div>
                   ))}
                 </div>
               </div>
+              )}
+
+              {/* Brute-Force IP Lockouts & Manual Unblock (Admin Only) */}
+              {session.user?.role === "admin" && (
+              <div className="rounded-2xl border border-slate-200 bg-white p-5">
+                <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Shield className="h-4 w-4 text-[#0f2942]" />
+                    <div>
+                      <h3 className="text-sm font-bold text-slate-950">
+                        Login IP Lockouts & Manual Unblock ({configDraft?.loginMaxFailures ?? 5} Strikes = {configDraft?.loginLockoutHours ?? 24}h Block)
+                      </h3>
+                      <p className="text-xs text-slate-600">
+                        Your current IP: <span className="font-mono font-semibold">{currentClientIp || "local"}</span>. Blocked IPs cannot log into any account until unblocked below or the timer expires.
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <span className="rounded-lg bg-slate-100 px-2.5 py-1 text-xs font-bold text-slate-700">
+                      {ipLockouts.filter((r) => r.isCurrentlyBlocked).length} active bans
+                    </span>
+                    {ipLockouts.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={handleUnblockAllIps}
+                        className="rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1 text-[11px] font-semibold text-rose-800 hover:bg-rose-100"
+                      >
+                        Unblock All
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {/* Manual Unblock Any IP */}
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    if (!manualUnblockIp.trim()) return;
+                    void handleUnblockIp(manualUnblockIp.trim());
+                    setManualUnblockIp("");
+                  }}
+                  className="mb-3 flex flex-wrap items-center gap-2"
+                >
+                  <input
+                    type="text"
+                    value={manualUnblockIp}
+                    onChange={(e) => setManualUnblockIp(e.target.value)}
+                    placeholder="Enter any IPv4 / IPv6 address to unblock (e.g. 203.0.113.42)"
+                    className="min-w-[240px] flex-1 rounded-xl border border-slate-300 px-3 py-2 font-mono text-xs"
+                  />
+                  <button
+                    type="submit"
+                    disabled={!manualUnblockIp.trim() || Boolean(unblockingIp)}
+                    className="rounded-xl bg-[#0f2942] px-4 py-2 text-xs font-semibold text-white hover:bg-[#173b5e] disabled:opacity-50"
+                  >
+                    Unblock Any IP
+                  </button>
+                </form>
+
+                {ipLockouts.length === 0 ? (
+                  <p className="rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-3 text-xs text-slate-600">
+                    No failed login watch entries or blocked IP addresses right now.
+                  </p>
+                ) : (
+                  <div className="divide-y divide-slate-100 rounded-xl border border-slate-200">
+                    {ipLockouts.map((row) => {
+                      const hrsLeft = row.isCurrentlyBlocked
+                        ? Math.max(
+                            1,
+                            Math.ceil((row.blockedUntil - Math.floor(Date.now() / 1000)) / 3600)
+                          )
+                        : 0;
+                      return (
+                        <div
+                          key={row.ip}
+                          className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 text-xs"
+                        >
+                          <div>
+                            <div className="font-mono font-semibold text-slate-950">
+                              {row.ip}{" "}
+                              {row.isCurrentlyBlocked ? (
+                                <span className="ml-1 rounded bg-rose-100 px-1.5 py-0.5 font-sans text-[10px] font-bold text-rose-800">
+                                  BLOCKED (~{hrsLeft}h left)
+                                </span>
+                              ) : (
+                                <span className="ml-1 rounded bg-amber-100 px-1.5 py-0.5 font-sans text-[10px] font-bold text-amber-800">
+                                  {row.failedAttempts}/{configDraft?.loginMaxFailures ?? 5} failures
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-[11px] text-slate-500">
+                              {row.lastReason || "Failed login"}
+                              {row.lastEmail ? ` · Last email: ${row.lastEmail}` : ""}
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={unblockingIp === row.ip}
+                            onClick={() => handleUnblockIp(row.ip)}
+                            className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-800 hover:bg-slate-50 disabled:opacity-50"
+                          >
+                            {unblockingIp === row.ip
+                              ? "Clearing..."
+                              : row.isCurrentlyBlocked
+                                ? "Unblock IP"
+                                : "Clear Counter"}
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+              )}
             </div>
           )}
         </main>

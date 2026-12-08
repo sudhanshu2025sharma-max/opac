@@ -9,12 +9,34 @@ import {
   resolveGoogleRedirectUri,
 } from "@/lib/admin-auth";
 import { logBackendEvent } from "@/lib/admin-telemetry";
+import {
+  checkIpLoginBlocked,
+  checkRateLimit,
+  clearIpLoginFailuresOnSuccess,
+  MAX_LOGIN_FAILURES,
+  recordFailedLoginAttempt,
+} from "@/lib/security";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 export async function GET(req: NextRequest) {
   const origin = getRequestOrigin(req);
+
+  const lockStatus = await checkIpLoginBlocked(req);
+  if (lockStatus.blocked) {
+    return NextResponse.redirect(
+      `${origin}/admin?error=ip_blocked&retry_after=${lockStatus.retryAfterSec}`
+    );
+  }
+
+  const rl = await checkRateLimit(req, "auth_oauth_cb", 25, 900);
+  if (!rl.allowed) {
+    return NextResponse.redirect(
+      `${origin}/admin?error=rate_limited&retry_after=${rl.retryAfterSec}`
+    );
+  }
+
   const code = req.nextUrl.searchParams.get("code");
   const state = req.nextUrl.searchParams.get("state");
   const oauthErr = req.nextUrl.searchParams.get("error");
@@ -66,18 +88,43 @@ export async function GET(req: NextRequest) {
 
     const email = (profile.email || "").trim().toLowerCase();
     if (!email || !profile.verified_email) {
+      const failStatus = await recordFailedLoginAttempt(
+        req,
+        "Google OAuth unverified email",
+        email || undefined
+      );
+      if (failStatus.blocked) {
+        return NextResponse.redirect(
+          `${origin}/admin?error=ip_blocked&retry_after=${failStatus.retryAfterSec}`
+        );
+      }
       return NextResponse.redirect(`${origin}/admin?error=email_unverified`);
     }
 
     const allowed = await findAllowedAdmin(email);
     if (!allowed) {
-      await logBackendEvent("warn", "auth:google", `Blocked unauthorized Google SSO login: ${email}`, {
-        email,
-      });
+      const failStatus = await recordFailedLoginAttempt(
+        req,
+        "Google SSO account not on allowlist",
+        email
+      );
+      await logBackendEvent(
+        "warn",
+        "auth:google",
+        `Blocked unauthorized Google SSO login: ${email} from ${failStatus.ip} (attempt ${failStatus.failedAttempts}/${MAX_LOGIN_FAILURES}${failStatus.blocked ? " -> IP BLOCKED 24H" : ""})`,
+        { email }
+      );
+      if (failStatus.blocked) {
+        return NextResponse.redirect(
+          `${origin}/admin?error=ip_blocked&retry_after=${failStatus.retryAfterSec}`
+        );
+      }
       return NextResponse.redirect(
-        `${origin}/admin?error=not_authorized&email=${encodeURIComponent(email)}`
+        `${origin}/admin?error=not_authorized&email=${encodeURIComponent(email)}&remaining=${failStatus.remainingAttempts}`
       );
     }
+
+    await clearIpLoginFailuresOnSuccess(req);
 
     await logBackendEvent("info", "auth:google", `Admin signed in via Google SSO: ${email}`, {
       role: allowed.role,

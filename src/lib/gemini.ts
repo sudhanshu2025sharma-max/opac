@@ -1,17 +1,176 @@
+import {
+  resolveRuntimeGeminiCredentials,
+  type LlmProvider,
+} from "./admin-telemetry";
 import { analyzeMultilingualQuery } from "./multilingual";
 import type { AggregationResult, QueryPlan, ScoredBook } from "./types";
 
-function getGeminiConfig() {
-  const apiKey = process.env.GEMINI_API_KEY || process.env.gemini_api_key;
-  if (!apiKey) {
-    throw new Error("Missing GEMINI_API_KEY in environment");
+async function getLlmConfig() {
+  const runtime = await resolveRuntimeGeminiCredentials();
+  if (!runtime.apiKey) {
+    throw new Error(
+      "Missing LLM API key in Admin Runtime Settings and environment"
+    );
   }
   return {
-    apiKey,
-    chatModel: process.env.GEMINI_MODEL || "gemini-3.5-flash-lite",
-    embedModel: process.env.GEMINI_EMBED_MODEL || "gemini-embedding-001",
-    embedDim: Number(process.env.GEMINI_EMBED_DIM || "768"),
+    provider: runtime.provider,
+    baseUrl: runtime.baseUrl,
+    apiKey: runtime.apiKey,
+    embedApiKey: runtime.embedApiKey,
+    chatModel: runtime.model,
+    embedModel: runtime.embedModel,
+    embedDim: runtime.embedDim,
+    source: runtime.source,
   };
+}
+
+function buildOpenAiCompatibleEndpoint(baseUrl: string, apiKey: string): string {
+  let clean = baseUrl.trim().replace(/\/+$/, "");
+  if (!clean) {
+    if (apiKey.startsWith("gsk_")) clean = "https://api.groq.com/openai/v1";
+    else if (apiKey.startsWith("sk-or-")) clean = "https://openrouter.ai/api/v1";
+    else clean = "https://api.openai.com/v1";
+  }
+  if (clean.endsWith("/chat/completions")) return clean;
+  if (/\/v\d+$/.test(clean) || clean.endsWith("/openai")) {
+    return `${clean}/chat/completions`;
+  }
+  return `${clean}/v1/chat/completions`;
+}
+
+async function callUniversalLlm(params: {
+  provider: LlmProvider;
+  baseUrl?: string;
+  apiKey: string;
+  model: string;
+  prompt: string;
+  temperature?: number;
+  maxTokens?: number;
+  jsonMode?: boolean;
+}): Promise<string> {
+  const {
+    provider,
+    baseUrl = "",
+    apiKey,
+    model,
+    prompt,
+    temperature = 0.2,
+    maxTokens,
+    jsonMode = false,
+  } = params;
+
+  if (provider === "anthropic") {
+    const endpoint = baseUrl.trim()
+      ? `${baseUrl.trim().replace(/\/+$/, "")}/v1/messages`.replace("/v1/v1/", "/v1/")
+      : "https://api.anthropic.com/v1/messages";
+    const res = await fetch(endpoint, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-api-key": apiKey,
+        "anthropic-version": "2023-06-01",
+      },
+      body: JSON.stringify({
+        model,
+        max_tokens: maxTokens ?? 1400,
+        temperature,
+        messages: [{ role: "user", content: prompt }],
+      }),
+      cache: "no-store",
+    });
+    if (!res.ok) {
+      const errText = await res.text();
+      throw new Error(
+        `Anthropic API error (${res.status}): ${errText.replaceAll(apiKey, "[REDACTED]").slice(0, 220)}`
+      );
+    }
+    const data = (await res.json()) as {
+      content?: { type?: string; text?: string }[];
+    };
+    return (
+      data.content?.find((c) => c.type === "text")?.text ??
+      data.content?.[0]?.text ??
+      ""
+    );
+  }
+
+  if (provider === "openai" || provider === "openai_compatible") {
+    const endpoint =
+      provider === "openai" && !baseUrl.trim()
+        ? "https://api.openai.com/v1/chat/completions"
+        : buildOpenAiCompatibleEndpoint(baseUrl, apiKey);
+
+    const reqBody: Record<string, unknown> = {
+      model,
+      messages: [{ role: "user", content: prompt }],
+      temperature,
+    };
+    if (maxTokens !== undefined) reqBody.max_tokens = maxTokens;
+    if (jsonMode) reqBody.response_format = { type: "json_object" };
+
+    let res = await fetch(endpoint, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify(reqBody),
+      cache: "no-store",
+    });
+
+    // Some OpenAI-compatible endpoints reject response_format: json_object
+    if (!res.ok && jsonMode && (res.status === 400 || res.status === 422)) {
+      delete reqBody.response_format;
+      res = await fetch(endpoint, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${apiKey}`,
+        },
+        body: JSON.stringify(reqBody),
+        cache: "no-store",
+      });
+    }
+
+    if (!res.ok) {
+      const errText = await res.text();
+      throw new Error(
+        `LLM API error (${res.status}): ${errText.replaceAll(apiKey, "[REDACTED]").slice(0, 220)}`
+      );
+    }
+    const data = (await res.json()) as {
+      choices?: { message?: { content?: string } }[];
+    };
+    return data.choices?.[0]?.message?.content ?? "";
+  }
+
+  // Default: Google Gemini
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+  const generationConfig: Record<string, unknown> = { temperature };
+  if (maxTokens !== undefined) generationConfig.maxOutputTokens = maxTokens;
+  if (jsonMode) generationConfig.responseMimeType = "application/json";
+
+  const res = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      contents: [{ role: "user", parts: [{ text: prompt }] }],
+      generationConfig,
+    }),
+    cache: "no-store",
+  });
+
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(
+      `Gemini API error (${res.status}): ${errText.replaceAll(apiKey, "[REDACTED]").slice(0, 220)}`
+    );
+  }
+
+  const data = (await res.json()) as {
+    candidates?: { content?: { parts?: { text?: string }[] } }[];
+  };
+  return data.candidates?.[0]?.content?.parts?.[0]?.text ?? "";
 }
 
 let embedRateLimitedUntil = 0;
@@ -24,7 +183,12 @@ export async function embedQuery(text: string): Promise<{
     return { values: null, rateLimited: true };
   }
 
-  const { apiKey, embedModel, embedDim } = getGeminiConfig();
+  const runtime = await resolveRuntimeGeminiCredentials();
+  if (!runtime.embedApiKey) {
+    return { values: null, rateLimited: false };
+  }
+
+  const { embedApiKey: apiKey, embedModel, embedDim } = runtime;
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${embedModel}:embedContent?key=${apiKey}`;
 
   const res = await fetch(url, {
@@ -58,8 +222,7 @@ export async function embedQuery(text: string): Promise<{
 }
 
 export async function planLibraryQuery(userQuery: string): Promise<QueryPlan> {
-  const { apiKey, chatModel } = getGeminiConfig();
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${chatModel}:generateContent?key=${apiKey}`;
+  const { provider, baseUrl, apiKey, chatModel } = await getLlmConfig();
 
   const systemPrompt = `You are a Library Knowledge Graph & OPAC Query Planner + Query Enhancer for a university engineering/science library (Koha metadata with UDC/DDC classifications like 004/681.3 for Computer Science, 519 for Math/Optimization, 530 for Physics, 621 for Electrical/Mechanical).
 Given a user's query, return ONLY valid JSON matching this schema:
@@ -88,33 +251,20 @@ Rules:
 - Keep bm25Terms concise and high-signal (using corrected/expanded terms if the query was vague or misspelled).`;
 
   try {
-    const res = await fetch(url, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        contents: [
-          {
-            role: "user",
-            parts: [{ text: `${systemPrompt}\n\nUser query: "${userQuery}"` }],
-          },
-        ],
-        generationConfig: {
-          temperature: 0.1,
-          responseMimeType: "application/json",
-        },
-      }),
-      cache: "no-store",
+    const rawResponse = await callUniversalLlm({
+      provider,
+      baseUrl,
+      apiKey,
+      model: chatModel,
+      prompt: `${systemPrompt}\n\nUser query: "${userQuery}"`,
+      temperature: 0.1,
+      jsonMode: true,
     });
-
-    if (!res.ok) {
-      throw new Error(`Gemini plan error ${res.status}`);
-    }
-
-    const data = (await res.json()) as {
-      candidates?: { content?: { parts?: { text?: string }[] } }[];
-    };
-    const rawText = data.candidates?.[0]?.content?.parts?.[0]?.text ?? "{}";
-    const parsed = JSON.parse(rawText) as Partial<QueryPlan>;
+    const cleanedJson = rawResponse
+      .trim()
+      .replace(/^```(?:json)?\s*/i, "")
+      .replace(/\s*```$/i, "");
+    const parsed = JSON.parse(cleanedJson || "{}") as Partial<QueryPlan>;
 
     return {
       intent:
@@ -211,8 +361,7 @@ export async function synthesizeLibraryAnswer(params: {
   books: ScoredBook[];
   aggregation: AggregationResult | null;
 }): Promise<string> {
-  const { apiKey, chatModel } = getGeminiConfig();
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${chatModel}:generateContent?key=${apiKey}`;
+  const { provider, baseUrl, apiKey, chatModel } = await getLlmConfig();
 
   let contextBlock = "";
 
@@ -266,26 +415,90 @@ User Query: "${params.userQuery}"
 
 ${contextBlock}`;
 
-  const res = await fetch(url, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      contents: [{ role: "user", parts: [{ text: prompt }] }],
-      generationConfig: { temperature: 0.2 },
-    }),
-    cache: "no-store",
+  const rawAnswer = await callUniversalLlm({
+    provider,
+    baseUrl,
+    apiKey,
+    model: chatModel,
+    prompt,
+    temperature: 0.2,
   });
+  return (
+    rawAnswer || "Unable to generate a summary for the retrieved records."
+  ).replace(/\u2014/g, " - ");
+}
 
-  if (!res.ok) {
-    const errText = await res.text();
-    throw new Error(`Gemini synthesis failed (${res.status}): ${errText.slice(0, 200)}`);
+export async function testLlmConnection(override?: {
+  provider?: LlmProvider;
+  baseUrl?: string;
+  apiKey?: string;
+  model?: string;
+}): Promise<{
+  ok: boolean;
+  provider: LlmProvider;
+  modelUsed: string;
+  source: "override" | "admin" | "env" | "none";
+  latencyMs: number;
+  replyPreview?: string;
+  error?: string;
+}> {
+  const t0 = Date.now();
+  const runtime = await resolveRuntimeGeminiCredentials(true);
+  const provider = override?.provider || runtime.provider;
+  const baseUrl = override?.baseUrl !== undefined ? override.baseUrl : runtime.baseUrl;
+  const overrideKey = override?.apiKey?.trim() || "";
+  const apiKey = overrideKey || runtime.apiKey;
+  const modelUsed =
+    override?.model?.trim() ||
+    runtime.model ||
+    process.env.LLM_MODEL ||
+    process.env.GEMINI_MODEL ||
+    "gemini-3.5-flash-lite";
+  const source: "override" | "admin" | "env" | "none" = overrideKey
+    ? "override"
+    : runtime.source;
+
+  if (!apiKey) {
+    return {
+      ok: false,
+      provider,
+      modelUsed,
+      source,
+      latencyMs: Date.now() - t0,
+      error: "No API key configured in Admin settings, Vault, or environment.",
+    };
   }
 
-  const data = (await res.json()) as {
-    candidates?: { content?: { parts?: { text?: string }[] } }[];
-  };
-  const rawAnswer =
-    data.candidates?.[0]?.content?.parts?.[0]?.text ??
-    "Unable to generate a summary for the retrieved records.";
-  return rawAnswer.replace(/\u2014/g, " - ");
+  try {
+    const reply = await callUniversalLlm({
+      provider,
+      baseUrl,
+      apiKey,
+      model: modelUsed,
+      prompt: "Reply with exactly: OK",
+      temperature: 0,
+      maxTokens: 20,
+    });
+
+    return {
+      ok: true,
+      provider,
+      modelUsed,
+      source,
+      latencyMs: Date.now() - t0,
+      replyPreview: (reply || "OK").trim().slice(0, 60),
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : "Network error testing LLM";
+    return {
+      ok: false,
+      provider,
+      modelUsed,
+      source,
+      latencyMs: Date.now() - t0,
+      error: msg.replaceAll(apiKey, "[REDACTED]").slice(0, 200),
+    };
+  }
 }
+
+export const testGeminiConnection = testLlmConnection;

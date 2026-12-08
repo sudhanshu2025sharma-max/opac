@@ -1,12 +1,10 @@
+import { resolveEncryptedVaultSecret } from "./admin-telemetry";
 import { getTursoClient } from "./turso";
 import type { BookRecord } from "./types";
 
-function getGoogleBooksApiKey(): string | null {
-  return (
-    process.env.GOOGLE_BOOKS_API_KEY ||
-    process.env.Google_Books_API_KEY ||
-    null
-  );
+async function getGoogleBooksApiKey(): Promise<string | null> {
+  const sec = await resolveEncryptedVaultSecret("GOOGLE_BOOKS_API_KEY");
+  return sec.value || null;
 }
 
 function normalizeCoverUrl(url: string | undefined): string {
@@ -72,7 +70,7 @@ export async function enrichAndCacheBookCovers<T extends BookRecord>(
   books: T[],
   maxLookups = 6
 ): Promise<T[]> {
-  const apiKey = getGoogleBooksApiKey();
+  const apiKey = await getGoogleBooksApiKey();
   if (!apiKey || books.length === 0) return books;
 
   const toFetch = books

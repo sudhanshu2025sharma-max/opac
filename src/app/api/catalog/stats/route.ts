@@ -1,12 +1,15 @@
-import { NextResponse } from "next/server";
+import { NextRequest, NextResponse } from "next/server";
 import { runCypher } from "@/lib/neo4j";
+import { checkRateLimit, rateLimitResponse } from "@/lib/security";
 import { getCatalogStats } from "@/lib/turso";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-export async function GET() {
+export async function GET(req: NextRequest) {
   try {
+    const rl = await checkRateLimit(req, "catalog_stats", 30, 60);
+    if (!rl.allowed) return rateLimitResponse(rl);
     const [tursoStats, neoStats] = await Promise.all([
       getCatalogStats(),
       runCypher<{ label: string; count: number }>(
